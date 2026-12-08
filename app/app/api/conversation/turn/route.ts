@@ -41,9 +41,10 @@ export const maxDuration = 60
 
 export async function POST(request: NextRequest) {
   const startTime = Date.now()
+  const variant = process.env.CONVERSATION_OVERLAP_TTS_SAVE === 'true' ? 'overlap' : 'serial'
   const measuredStart = performance.now()
   let activeLease: { profileId: string; conversationId: string; turnIndex: number; lease: string } | null = null
-  const timing = { auth_ms: 0, profile_ms: 0, context_ms: 0, quota_scenario_ms: 0, asr_ms: 0, reply_ms: 0, tts_ms: 0, persistence_ms: 0, server_ms: 0 }
+  const timing = { auth_ms: 0, form_data_ms: 0, profile_ms: 0, context_ms: 0, quota_scenario_ms: 0, asr_ms: 0, reply_ms: 0, tts_ms: 0, durable_save_ms: 0, journal_ms: 0, persistence_ms: 0, server_ms: 0 }
 
   try {
     const authStart = performance.now()
@@ -57,7 +58,9 @@ export async function POST(request: NextRequest) {
     }
 
     // 2. 解析请求
+    const formStart = performance.now()
     const formData = await request.formData()
+    timing.form_data_ms = Math.round(performance.now() - formStart)
     const audio = validateAudioFile(formData.get('audio'))
     const conversationId = formData.get('conversation_id')
     const turnIndex = Number(formData.get('turn_index'))
@@ -92,7 +95,7 @@ export async function POST(request: NextRequest) {
     if (!context) return NextResponse.json({ error: 'Please start a new conversation.' }, { status: 409 })
     const { session: conv, turns: history } = context
     const existingTurn = history.find(turn => turn.turn_index === turnIndex)
-    if (existingTurn) return NextResponse.json(turnResponse(existingTurn, null))
+    if (existingTurn) return NextResponse.json(turnResponse(existingTurn, null, true))
     if (conv.completed_at) return NextResponse.json({ error: 'Conversation has already ended' }, { status: 409 })
     if (turnIndex !== history.length) return NextResponse.json({ error: 'Unexpected turn index. Please start a new conversation.' }, { status: 409 })
     const scenarioId = conv.scenario_id
@@ -113,7 +116,7 @@ export async function POST(request: NextRequest) {
     timing.quota_scenario_ms = Math.round(performance.now() - quotaScenarioStart)
     if (reservationResult.status === 'rejected') throw reservationResult.reason
     const reservation = reservationResult.value
-    if (reservation.state === 'completed' && reservation.turn_data) return NextResponse.json(turnResponse(reservation.turn_data, null))
+    if (reservation.state === 'completed' && reservation.turn_data) return NextResponse.json(turnResponse(reservation.turn_data, null, true))
     if (reservation.state === 'processing') return NextResponse.json({ error: 'This recording is still processing. Please retry shortly.' }, { status: 409, headers: { 'Retry-After': '5' } })
     if (reservation.state === 'conflict') return NextResponse.json({ error: 'The conversation changed. Please start a new conversation.' }, { status: 409 })
     if (reservation.state === 'quota_denied') {
@@ -218,21 +221,24 @@ export async function POST(request: NextRequest) {
     // Only learner transcript corrections belong in feedback and the journal.
     // Vocabulary used by the tutor must never be attributed to the learner.
 
-    // 9. TTS：AI 文字 → 语音
-    let aiAudioBase64: string | null = null
-    const ttsStart = performance.now()
-    try {
-      const ttsResult = await synthesizeSpeech(aiResponse.reply, profile.tts_voice_type as any || 'BV700_streaming')
-      aiAudioBase64 = ttsResult.audioBase64
-    } catch (ttsError) {
-      console.error('TTS failed:', ttsError)
-      // TTS 失败不阻断流程（用户还能看文字）
-    }
-
-    timing.tts_ms = Math.round(performance.now() - ttsStart)
-
-    // 10. 保存到数据库
-    const latencyMs = Date.now() - startTime
+    // Audio is optional. A settled audio task must never bypass the durable save
+    // or surface an unhandled rejection if saving fails while TTS is in flight.
+    const audioTask = (async () => {
+      const ttsStart = performance.now()
+      try {
+        return (await synthesizeSpeech(aiResponse.reply, profile.tts_voice_type as any || 'BV700_streaming')).audioBase64
+      } catch {
+        console.error('[conversation/turn] TTS failed; returning saved text only')
+        return null
+      } finally {
+        timing.tts_ms = Math.round(performance.now() - ttsStart)
+      }
+    })()
+    const serialAudio = variant === 'serial' ? await audioTask : null
+    // The historical field means request-to-TTS-complete, before a serial
+    // save. An overlapping save cannot populate it without changing its
+    // meaning; omit it from the save in this experimental variant.
+    const latencyMs = variant === 'serial' ? Date.now() - startTime : undefined
 
     const persistenceStart = performance.now()
     let savedTurn: VerifiedTurn
@@ -255,11 +261,14 @@ export async function POST(request: NextRequest) {
     } catch (dbError) {
       console.error('Database save failed:', dbError)
       return NextResponse.json({ error: 'Could not save your practice. Please try again.' }, { status: 500 })
+    } finally {
+      timing.durable_save_ms = Math.round(performance.now() - persistenceStart)
     }
 
     const warnings: string[] = []
     // Journal enrichment must not turn a durable practice save into a retry.
     if (!savedTurn.duplicate && aiResponse.errors && aiResponse.errors.length > 0) {
+      const journalStart = performance.now()
       try {
         await createMistakesFromErrors({
           userId: profile.id,
@@ -271,16 +280,21 @@ export async function POST(request: NextRequest) {
       } catch (journalError) {
         console.error('Practice saved but mistake journal update failed:', journalError)
         warnings.push('Your practice was saved, but corrections could not be added to the mistake journal.')
+      } finally {
+        timing.journal_ms = Math.round(performance.now() - journalStart)
       }
     }
 
     timing.persistence_ms = Math.round(performance.now() - persistenceStart)
+    const aiAudioBase64 = variant === 'serial' ? serialAudio : await audioTask
     timing.server_ms = Math.round(performance.now() - measuredStart)
     // 11. 返回结果
     return NextResponse.json({
-      ...turnResponse(savedTurn, savedTurn.duplicate ? null : aiAudioBase64),
+      ...turnResponse(savedTurn, savedTurn.duplicate ? null : aiAudioBase64, Boolean(savedTurn.duplicate)),
       ...(warnings.length ? { warning: warnings.join(' ') } : {}),
-      latency_ms: latencyMs,
+      latency_ms: latencyMs ?? null,
+      timing_version: 2,
+      timing_variant: variant,
       timing
     })
   } catch (error) {
@@ -297,9 +311,9 @@ export async function POST(request: NextRequest) {
   }
 }
 
-function turnResponse(turn: VerifiedTurn, audio: string | null) {
+function turnResponse(turn: VerifiedTurn, audio: string | null, replayed: boolean) {
   return {
-    user_text: turn.user_text, ai_reply: turn.ai_text, ai_audio: audio,
+    user_text: turn.user_text, ai_reply: turn.ai_text, ai_audio: audio, replayed,
     errors: turn.errors || [],
     scores: { pronunciation: null, grammar: turn.grammar_score ?? null, word_choice: turn.word_choice_score ?? null, fluency: null },
     assessment_basis: 'transcript_only', conversation_complete: turn.conversation_complete ?? false,

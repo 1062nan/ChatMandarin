@@ -1,11 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { NextRequest } from 'next/server'
-const mocks = vi.hoisted(() => ({ client: vi.fn(), save: vi.fn(), history: vi.fn(), asr: vi.fn(), response: vi.fn(), mistakes: vi.fn(), prompt: vi.fn(), quota: vi.fn(), release: vi.fn(), session: vi.fn() }))
+const mocks = vi.hoisted(() => ({ client: vi.fn(), save: vi.fn(), history: vi.fn(), asr: vi.fn(), tts: vi.fn(), response: vi.fn(), mistakes: vi.fn(), prompt: vi.fn(), quota: vi.fn(), release: vi.fn(), session: vi.fn() }))
 vi.mock('@/lib/supabase/server', () => ({ createSupabaseServerClient: mocks.client }))
 vi.mock('@/lib/db/conversations', () => ({ getConversationContext: async (...args: unknown[]) => { const session = await mocks.session(...args); return session ? { session, turns: await mocks.history(...args) } : null } }))
 vi.mock('@/lib/db/conversation-submission', () => ({ conversationFingerprint: () => 'hash', reserveConversation: mocks.quota, finishConversation: (_lease: string, args: unknown) => mocks.save(args), failConversation: mocks.release }))
 vi.mock('@/lib/ai/volcengine-asr', () => ({ recognizeSpeech: mocks.asr }))
-vi.mock('@/lib/ai/volcengine-tts', () => ({ synthesizeSpeech: async () => ({ audioBase64: null }) }))
+vi.mock('@/lib/ai/volcengine-tts', () => ({ synthesizeSpeech: mocks.tts }))
 vi.mock('@/lib/ai/deepseek', () => ({ getConversationResponse: mocks.response }))
 vi.mock('@/lib/ai/prompts', () => ({ buildConversationPrompt: mocks.prompt }))
 vi.mock('@/lib/db/mistakes', () => ({ createMistakesFromErrors: mocks.mistakes }))
@@ -23,17 +23,27 @@ function query(data: unknown) {
 function client(ended = false) {
   return { auth: { getUser: async () => ({ data: { user: { id: 'auth' } } }) }, from: (table: string) => query(table === 'profiles' ? { id: 'owner' } : table === 'conversations' ? { user_id: 'owner', scenario: 'real-scenario', hsk_level: 2, correction_mode: 'friendly', ended_at: ended ? 'yesterday' : null } : { name: { en: 'Real scenario' } }) }
 }
-function request(audio: Blob = encodeWAV(new Float32Array(16000))) {
+function fixtureWav(seconds: number) {
+  return encodeWAV(Float32Array.from({ length: seconds * 16000 }, (_, n) => 0.25 * Math.sin(n / 16000 * 2 * Math.PI * 440)))
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(r => { resolve = r })
+  return { promise, resolve }
+}
+function request(audio: Blob = fixtureWav(1), turnIndex = 0) {
   const form = new FormData()
   form.append('audio', audio, 'recording.wav')
   form.append('conversation_id', 'session')
-  form.append('turn_index', '0')
+  form.append('turn_index', String(turnIndex))
   form.append('scenario_id', 'tampered')
   form.append('hsk_level', '6')
   return new NextRequest('http://localhost/api/conversation/turn', { method: 'POST', body: form })
 }
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.stubEnv('CONVERSATION_OVERLAP_TTS_SAVE', 'false')
+  mocks.tts.mockResolvedValue({ audioBase64: null })
   mocks.client.mockResolvedValue(client())
   mocks.save.mockResolvedValue({ id: 'turn', user_text: '你好', ai_text: '你好', errors: [], grammar_score: null, word_choice_score: null })
   mocks.session.mockResolvedValue({ scenario_id: 'real-scenario', hsk_level: 2, correction_mode: 'friendly', completed_at: null })
@@ -44,6 +54,7 @@ beforeEach(() => {
   mocks.quota.mockResolvedValue({ state: 'reserved', lease_token: 'lease' })
   mocks.release.mockResolvedValue(true)
 })
+afterEach(() => vi.unstubAllEnvs())
 describe('conversation turn persistence contract', () => {
   it('releases failed leases so identical audio can retry through the durable reservation', async () => {
     mocks.asr.mockRejectedValue(new Error('simulated ASR failure'))
@@ -65,7 +76,7 @@ describe('conversation turn persistence contract', () => {
     expect(response.status).toBe(200)
     const body = await response.json()
     expect(Object.values(body.scores)).toEqual([null, null, null, null])
-    expect(Object.keys(body.timing).sort()).toEqual(['asr_ms', 'auth_ms', 'context_ms', 'persistence_ms', 'profile_ms', 'quota_scenario_ms', 'reply_ms', 'server_ms', 'tts_ms'])
+    expect(Object.keys(body.timing).sort()).toEqual(['asr_ms', 'auth_ms', 'context_ms', 'durable_save_ms', 'form_data_ms', 'journal_ms', 'persistence_ms', 'profile_ms', 'quota_scenario_ms', 'reply_ms', 'server_ms', 'tts_ms'])
     for (const value of Object.values(body.timing)) expect(value).toEqual(expect.any(Number))
     expect(body.timing.server_ms).toBeGreaterThanOrEqual(body.timing.asr_ms)
     expect(mocks.prompt).toHaveBeenCalledWith(expect.objectContaining({ scenarioId: 'real-scenario', hskLevel: 2 }))
@@ -79,7 +90,8 @@ describe('conversation turn persistence contract', () => {
     mocks.history.mockResolvedValueOnce([{ turn_index: 0, user_text: '之前', ai_text: '保存的回复', grammar_score: 80, word_choice_score: null }])
     const response = await POST(request())
     expect(response.status).toBe(200)
-    expect((await response.json()).ai_reply).toBe('保存的回复')
+    expect(await response.json()).toMatchObject({ ai_reply: '保存的回复', ai_audio: null, replayed: true })
+    expect(mocks.tts).not.toHaveBeenCalled()
     expect(mocks.quota).not.toHaveBeenCalled()
     expect(mocks.asr).not.toHaveBeenCalled()
     expect(mocks.save).not.toHaveBeenCalled()
@@ -119,7 +131,8 @@ describe('conversation turn persistence contract', () => {
   it('replays a concurrent completed reservation without recognition', async () => {
     mocks.quota.mockResolvedValueOnce({ state: 'completed', turn_data: { id: 'turn', ai_text: 'Saved' } })
     const response = await POST(request())
-    expect((await response.json()).ai_reply).toBe('Saved')
+    expect(await response.json()).toMatchObject({ ai_reply: 'Saved', ai_audio: null, replayed: true })
+    expect(mocks.tts).not.toHaveBeenCalled()
     expect(mocks.asr).not.toHaveBeenCalled()
     expect(mocks.release).not.toHaveBeenCalled()
   })
@@ -132,5 +145,108 @@ describe('conversation turn persistence contract', () => {
     expect((await POST(request())).status).toBe(409)
     expect(mocks.quota).not.toHaveBeenCalled()
     expect(mocks.save).not.toHaveBeenCalled()
+  })
+})
+
+
+describe('voice latency pilot estimators and invariants', () => {
+  it.each([2, 7, 15])('overlaps entire TTS with saving on a %ss WAV, while keeping Mandarin response and voice', async duration => {
+    vi.stubEnv('CONVERSATION_OVERLAP_TTS_SAVE', 'true')
+    const audio = deferred<{ audioBase64: string }>()
+    const save = deferred<unknown>()
+    const reply = '当然可以。您要加冰吗？'
+    const errors = [{ type: 'grammar', user_said: '我要一杯冰', correct: '我要一杯加冰的茶' }]
+    mocks.tts.mockReturnValueOnce(audio.promise)
+    mocks.asr.mockResolvedValueOnce({ text: '我要一杯冰' })
+    mocks.response.mockResolvedValueOnce({ reply, errors, scores: { grammar: 80 } })
+    mocks.save.mockReturnValueOnce(save.promise)
+    let returned = false
+    const requestFlight = POST(request(fixtureWav(duration))).then(result => { returned = true; return result })
+    await vi.waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(1))
+    expect(mocks.tts).toHaveBeenCalledExactlyOnceWith(reply, 'BV700_streaming')
+    expect(mocks.save).toHaveBeenCalledWith(expect.objectContaining({
+      userAudioDurationMs: duration * 1000, aiResponseLatencyMs: undefined, aiText: reply, errors,
+    }))
+    audio.resolve({ audioBase64: 'test-audio' })
+    await Promise.resolve()
+    expect(returned).toBe(false)
+    expect(mocks.mistakes).not.toHaveBeenCalled()
+    save.resolve({ id: 'turn', ai_text: reply, errors, grammar_score: 80 })
+    expect(await (await requestFlight).json()).toMatchObject({
+      ai_reply: reply, ai_audio: 'test-audio', errors,
+      timing_variant: 'overlap', timing_version: 2, latency_ms: null, replayed: false,
+    })
+    expect(mocks.quota).toHaveBeenCalledTimes(1)
+    expect(mocks.mistakes).toHaveBeenCalledTimes(1)
+    expect(mocks.release).not.toHaveBeenCalled()
+  })
+
+  it('defaults to serial when unset and persists the legacy latency field', async () => {
+    vi.stubEnv('CONVERSATION_OVERLAP_TTS_SAVE', undefined)
+    const audio = deferred<{ audioBase64: string }>()
+    mocks.tts.mockReturnValueOnce(audio.promise)
+    const flight = POST(request(fixtureWav(7)))
+    await vi.waitFor(() => expect(mocks.tts).toHaveBeenCalledTimes(1))
+    expect(mocks.save).not.toHaveBeenCalled()
+    audio.resolve({ audioBase64: 'test-audio' })
+    const body = await (await flight).json()
+    expect(body).toMatchObject({ latency_ms: expect.any(Number), timing_variant: 'serial' })
+    expect(mocks.save).toHaveBeenCalledWith(expect.objectContaining({ aiResponseLatencyMs: body.latency_ms }))
+  })
+
+  it('passes through server-selected Mandarin voice and identical prompt, history, and corrections in both variants', async () => {
+    const transcript = '可以少放一点糖吗？'
+    const reply = '可以。您想要微糖还是无糖？'
+    const errors = [{ type: 'grammar', user_said: '少糖一点放', correct: '少放一点糖' }]
+    const expectedHistory = [
+      { role: 'user', content: '我要奶茶。' },
+      { role: 'assistant', content: '您想要多甜？' },
+      { role: 'user', content: transcript },
+    ]
+    mocks.prompt.mockReturnValue('canonical prompt')
+    mocks.asr.mockResolvedValue({ text: transcript })
+    mocks.response.mockResolvedValue({ reply, errors, scores: { grammar: 83 } })
+    mocks.history.mockResolvedValue([{ turn_index: 0, user_text: '我要奶茶。', ai_text: '您想要多甜？' }])
+    mocks.save.mockResolvedValue({ id: 'turn', user_text: transcript, ai_text: reply, errors, grammar_score: 83 })
+    mocks.tts.mockResolvedValue({ audioBase64: 'same-audio-fixture' })
+    const account = client()
+    mocks.client.mockResolvedValue({
+      ...account, from: (table: string) => table === 'profiles' ? query({ id: 'owner', tts_voice_type: 'BV701_streaming' }) : account.from(table),
+    })
+    async function run(mode: string) {
+      vi.stubEnv('CONVERSATION_OVERLAP_TTS_SAVE', mode)
+      const wav = fixtureWav(7)
+      return POST(request(wav, 1))
+    }
+    const both = await Promise.all([await run('false'), await run('true')])
+    for (const res of both) {
+      expect(res.status).toBe(200)
+      expect(await res.json()).toMatchObject({ user_text: transcript, ai_reply: reply, ai_audio: 'same-audio-fixture', errors, scores: { grammar: 83 } })
+    }
+    expect(mocks.response.mock.calls).toEqual([['canonical prompt', expectedHistory], ['canonical prompt', expectedHistory]])
+    expect(mocks.tts.mock.calls).toEqual([[reply, 'BV701_streaming'], [reply, 'BV701_streaming']])
+  })
+
+  it('keeps a durable text reply if TTS fails, without attempting it again', async () => {
+    vi.stubEnv('CONVERSATION_OVERLAP_TTS_SAVE', 'true')
+    mocks.tts.mockRejectedValueOnce(new Error('provider error'))
+    const result = await POST(request())
+    expect(result.status).toBe(200)
+    expect(await result.json()).toMatchObject({ ai_reply: '你好', ai_audio: null, replayed: false })
+    expect(mocks.save).toHaveBeenCalledTimes(1)
+    expect(mocks.tts).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns no success or playback when the save fails with TTS in flight', async () => {
+    vi.stubEnv('CONVERSATION_OVERLAP_TTS_SAVE', 'true')
+    const audio = deferred<{ audioBase64: string }>()
+    mocks.tts.mockReturnValueOnce(audio.promise)
+    mocks.save.mockRejectedValueOnce(new Error('db failed'))
+    const result = await POST(request())
+    expect(result.status).toBe(500)
+    expect(await result.json()).not.toHaveProperty('ai_audio')
+    expect(mocks.release).toHaveBeenCalledTimes(1)
+    expect(mocks.mistakes).not.toHaveBeenCalled()
+    audio.resolve({ audioBase64: 'unused' })
   })
 })

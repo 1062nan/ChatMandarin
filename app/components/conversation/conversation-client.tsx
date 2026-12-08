@@ -6,6 +6,7 @@ import { toast } from 'sonner'
 import { Mic, MicOff, Loader2, Volume2, AlertCircle, CheckCircle2, X, Sparkles } from 'lucide-react'
 import { AudioRecorder } from '@/lib/audio/wav-encoder'
 import { validateConversationWav } from '@/lib/audio/conversation-wav'
+import { observeReplyPlayback, type ReplyPlaybackOutcome } from '@/lib/audio/reply-playback'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { cn } from '@/lib/utils/cn'
@@ -33,6 +34,46 @@ interface ConversationClientProps {
 
 type ConversationState = 'idle' | 'recording' | 'processing' | 'completed'
 
+type VoiceSource = 'recording' | 'upload' | 'retry' | 'manual'
+const safeStageKeys = [
+  'auth_ms', 'form_data_ms', 'profile_ms', 'context_ms', 'quota_scenario_ms', 'asr_ms',
+  'reply_ms', 'tts_ms', 'durable_save_ms', 'journal_ms', 'persistence_ms', 'server_ms',
+] as const
+
+function voiceTimingEnabled() {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('voiceTiming') === '1'
+}
+
+function voiceTiming(sample: {
+  source: VoiceSource
+  outcome: ReplyPlaybackOutcome | 'saved_text_replay' | 'no_audio' | 'request_error' | 'quota_denied' | 'invalid_recording' | 'manual_attempt'
+  from: number
+  wavMs?: number
+  responseMs?: number
+  stages?: unknown
+  variant?: unknown
+}) {
+  // Local, per-tab opt-in. Do not send timing, IDs, transcripts or recordings
+  // to a third-party analytics service.
+  if (!voiceTimingEnabled()) return
+  const stages: Record<string, number> = {}
+  const provided = sample.stages as Record<string, unknown> | undefined
+  for (const key of safeStageKeys) {
+    const value = provided?.[key]
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) stages[key] = value
+  }
+  console.info('[voice-timing-v2]', JSON.stringify({
+    source: sample.source,
+    outcome: sample.outcome,
+    variant: sample.variant === 'overlap' || sample.variant === 'serial' ? sample.variant : 'unknown',
+    stop_to_playing_ms: sample.outcome === 'played' ? Math.round(performance.now() - sample.from) : null,
+    wav_ready_ms: sample.wavMs ?? null,
+    fetch_to_body_ms: sample.responseMs ?? null,
+    stages,
+  }))
+}
+
+
 export function ConversationClient({
   scenarioId,
   scenarioName,
@@ -52,6 +93,9 @@ export function ConversationClient({
   const [error, setError] = useState<string | null>(null)
   const [audioRecorder] = useState(() => new AudioRecorder())
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const cancelReplyPlayback = useRef<(() => void) | null>(null)
+
+  useEffect(() => () => cancelReplyPlayback.current?.(), [])
   const lastRecording = useRef<Blob | null>(null)
   const submitting = useRef(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
@@ -161,12 +205,16 @@ export function ConversationClient({
     }
   }, [conversationId, state, audioRecorder])
 
-  const submitAudio = useCallback(async (blob: Blob) => {
+  const submitAudio = useCallback(async (
+    blob: Blob,
+    { source, from }: { source: VoiceSource; from: number } = { source: 'retry', from: performance.now() },
+  ) => {
     if (!conversationId || submitting.current) return
     submitting.current = true
     lastRecording.current = blob
     setError(null)
     setState('processing')
+    const wavMs = Math.round(performance.now() - from)
 
     try {
       const formData = new FormData()
@@ -186,6 +234,7 @@ export function ConversationClient({
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}))
         if (errData.upgrade_required) {
+          voiceTiming({ source, from, wavMs, outcome: 'quota_denied' })
           toast.error('Daily free limit reached. Upgrade to continue.')
           router.push('/settings')
           return
@@ -197,7 +246,7 @@ export function ConversationClient({
 
       lastRecording.current = null
       const requestMs = Math.round(performance.now() - requestStart)
-      if (data.timing) console.info('[conversation-timing]', JSON.stringify({ ...data.timing, turn: turnIndex + 1, request_ms: requestMs, playback_start_ms: null }))
+      const sample = { source, from, wavMs, responseMs: requestMs, stages: data.timing, variant: data.timing_variant }
       if (data.warning) toast.info(data.warning)
 
       // 添加用户消息
@@ -218,11 +267,18 @@ export function ConversationClient({
       setTurnIndex(prev => prev + 1)
       setState('idle')
 
-      // 播放 AI 音频
-      if (data.ai_audio) {
-        playAudio(data.ai_audio).then(started => {
-          if (data.timing) console.info('[conversation-playback-timing]', JSON.stringify({ turn: turnIndex + 1, playback_start_ms: started ? Math.round(performance.now() - requestStart) : null }))
-        })
+      // Auto-play only the saved turn's audio. A saved replay and a new
+      // text-only reply are distinct outcomes, neither counts as fast audio.
+      if (data.ai_audio && !voiceTimingEnabled()) {
+        void playAudio(data.ai_audio)
+      } else if (data.ai_audio && audioRef.current) {
+        cancelReplyPlayback.current?.()
+        audioRef.current.src = `data:audio/mp3;base64,${data.ai_audio}`
+        cancelReplyPlayback.current = observeReplyPlayback(
+          audioRef.current, outcome => voiceTiming({ ...sample, outcome }),
+        )
+      } else {
+        voiceTiming({ ...sample, outcome: data.replayed ? 'saved_text_replay' : data.ai_audio ? 'failed' : 'no_audio' })
       }
 
       // 对话完成
@@ -236,6 +292,7 @@ export function ConversationClient({
         toast(data.encouragement, { icon: '💡' })
       }
     } catch (err) {
+      voiceTiming({ source, from, wavMs, outcome: 'request_error' })
       setState('idle')
       setError((err as Error).message || 'Something went wrong. Please try again.')
     } finally { submitting.current = false }
@@ -244,17 +301,21 @@ export function ConversationClient({
   // 停止录音 → 发送处理
   const handleStopRecording = useCallback(async () => {
     if (state !== 'recording') return
+    const from = performance.now()
+    const invalidRecording = () => voiceTiming({ source: 'recording', from, outcome: 'invalid_recording' })
 
     let result: { blob: Blob; duration: number; diagnostics?: any } | null = null
     try {
       result = await audioRecorder.stop()
     } catch (err) {
       setState('idle')
+      invalidRecording()
       toast.error('录音失败：' + (err as Error).message)
       return
     }
 
     if (!result || result.blob.size < 1000 || result.duration < 0.3) {
+      invalidRecording()
       setState('idle')
       // 给出更有用的诊断
       const d = result?.diagnostics
@@ -272,6 +333,7 @@ export function ConversationClient({
 
     // 整段音量都很低 → 静音检测
     if (maxLevelRef.current < 0.01) {
+      invalidRecording()
       setState('idle')
       toast.error(
         '麦克风未检测到声音输入。请检查：1) 浏览器地址栏左侧 🔒 麦克风权限；' +
@@ -280,12 +342,14 @@ export function ConversationClient({
       return
     }
 
-    await submitAudio(result.blob)
+    await submitAudio(result.blob, { source: 'recording', from })
   }, [state, audioRecorder, submitAudio])
 
   const handleAudioUpload = async (file: File) => {
     if (!conversationId || state !== 'idle' || isEnding) return
+    const from = performance.now()
     if (file.size > 8 * 1024 * 1024) {
+      voiceTiming({ source: 'upload', from, outcome: 'invalid_recording' })
       setError('Audio file is too large (maximum 8 MB).')
       return
     }
@@ -293,20 +357,24 @@ export function ConversationClient({
     try {
       const validation = validateConversationWav(await file.arrayBuffer())
       if (!validation.ok) {
+        voiceTiming({ source: 'upload', from, outcome: 'invalid_recording' })
         setState('idle')
         setError(validation.error)
         return
       }
-      await submitAudio(file)
+      await submitAudio(file, { source: 'upload', from })
     } catch {
       setState('idle')
+      voiceTiming({ source: 'upload', from, outcome: 'invalid_recording' })
       setError('Could not read the audio file. Please try another WAV recording.')
     }
   }
 
   // 播放音频
-  const playAudio = async (base64: string): Promise<boolean> => {
+  const playAudio = async (base64: string, manual = false): Promise<boolean> => {
     if (!audioRef.current) return false
+    cancelReplyPlayback.current?.()
+    if (manual) voiceTiming({ source: 'manual', from: performance.now(), outcome: 'manual_attempt' })
     audioRef.current.src = `data:audio/mp3;base64,${base64}`
     try { await audioRef.current.play(); return true } catch { return false }
   }
@@ -412,7 +480,7 @@ export function ConversationClient({
       {/* 消息列表 */}
       <div className="flex-1 space-y-4 overflow-y-auto pb-4">
         {messages.map((msg, i) => (
-          <MessageBubble key={i} message={msg} onReplay={() => msg.audio && playAudio(msg.audio)} />
+          <MessageBubble key={i} message={msg} onReplay={() => msg.audio && playAudio(msg.audio, true)} />
         ))}
 
         {state === 'completed' && (
