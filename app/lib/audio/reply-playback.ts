@@ -7,7 +7,6 @@ export function observeReplyPlayback(
   deadlineMs = 10_000,
 ) {
   let done = false
-  let timeout: ReturnType<typeof setTimeout>
   const onPlaying = () => finish('played')
   const onError = () => finish('failed')
   function finish(outcome: ReplyPlaybackOutcome) {
@@ -22,9 +21,9 @@ export function observeReplyPlayback(
     typeof error === 'object' && error !== null && 'name' in error && error.name === 'NotAllowedError'
       ? 'blocked' : 'failed',
   )
+  const timeout = setTimeout(() => finish('timeout'), deadlineMs)
   audio.addEventListener('playing', onPlaying)
   audio.addEventListener('error', onError)
-  timeout = setTimeout(() => finish('timeout'), deadlineMs)
   try {
     void audio.play().catch(reject)
   } catch (error) {
