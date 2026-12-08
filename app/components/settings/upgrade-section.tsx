@@ -150,7 +150,7 @@ export function UpgradeSection({
           </p>
         )}
 
-        <p className="mb-4 text-sm text-muted-foreground">{plusSpeakingEnabled ? 'Free retains 1 speaking-practice session per UTC day. Plus includes that daily session plus 10 flexible bonus sessions per UTC calendar month. Daily allowance is used first; unused allowances do not roll over. Pro remains unlimited.' : 'Current speaking-practice limits use different periods: Free includes 1 session per day, while Plus includes 3 per month. Plus does not currently increase this allowance. New checkout remains unavailable until the plan design and billing lifecycle are verified.'}</p>
+        <p className="mb-4 text-sm text-muted-foreground">{plusSpeakingEnabled ? 'Free retains 1 speaking-practice session per UTC day. Plus includes that daily session plus 10 flexible bonus sessions per UTC calendar month. Daily allowance is used first; unused allowances do not roll over. Pro remains unlimited.' : 'Current speaking-practice limits use different periods: Free includes 1 session per day, while Plus includes 3 per month. Plus does not currently increase this allowance.'}</p>
 
         <div className="grid gap-4 sm:grid-cols-3">
           {plans.map((plan) => {
