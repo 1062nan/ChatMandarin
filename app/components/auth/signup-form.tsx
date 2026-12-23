@@ -1,5 +1,6 @@
 'use client'
 
+import { authHref, practiceEmailRedirect } from '@/lib/auth/return-path'
 import { useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
@@ -25,7 +26,7 @@ const signupSchema = z.object({
 
 type SignupValues = z.infer<typeof signupSchema>
 
-export function SignupForm() {
+export function SignupForm({ target }: { target: string | null }) {
   const router = useRouter()
   const [isLoading, setIsLoading] = useState(false)
   const supabase = getSupabaseClient()
@@ -45,6 +46,7 @@ export function SignupForm() {
         email: values.email,
         password: values.password,
         options: {
+          emailRedirectTo: practiceEmailRedirect(window.location.origin, target),
           data: {
             display_name: values.displayName
           }
@@ -66,10 +68,10 @@ export function SignupForm() {
       // 检查是否需要邮箱验证
       if (data.session === null) {
         toast.success('Account created! Please check your email to verify your account.')
-        router.push('/login?verified=pending')
+        router.push(authHref('/login', target, true))
       } else {
         toast.success('Welcome to ChatMandarin!')
-        router.push('/dashboard')
+        router.push(target ?? '/dashboard')
         router.refresh()
       }
     } catch (error: any) {

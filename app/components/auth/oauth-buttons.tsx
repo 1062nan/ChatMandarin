@@ -1,6 +1,7 @@
 'use client'
 
 import { useState } from 'react'
+import { readPracticeReturn } from '@/lib/auth/return-path'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { toast } from 'sonner'
 import { Loader2 } from 'lucide-react'
@@ -53,7 +54,7 @@ const providers: { id: OAuthProvider; label: string }[] = [
 export function OAuthButtons() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const redirectTo = searchParams.get('redirect') || '/dashboard'
+  const redirectTo = readPracticeReturn(searchParams.get('redirect')) || '/dashboard'
   const [loadingProvider, setLoadingProvider] = useState<OAuthProvider | null>(null)
   const supabase = getSupabaseClient()
 

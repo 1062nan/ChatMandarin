@@ -1,7 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { useRouter, useSearchParams } from 'next/navigation'
+import { useRouter } from 'next/navigation'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
@@ -19,10 +19,8 @@ const loginSchema = z.object({
 
 type LoginValues = z.infer<typeof loginSchema>
 
-export function LoginForm() {
+export function LoginForm({ target }: { target: string | null }) {
   const router = useRouter()
-  const searchParams = useSearchParams()
-  const redirectTo = searchParams.get('redirect') || '/dashboard'
   const [isLoading, setIsLoading] = useState(false)
   const supabase = getSupabaseClient()
 
@@ -45,7 +43,7 @@ export function LoginForm() {
       if (error) throw error
 
       toast.success('Welcome back!')
-      router.push(redirectTo)
+      router.push(target ?? '/dashboard')
       router.refresh()
     } catch (error: any) {
       toast.error(error?.message || 'Failed to login')

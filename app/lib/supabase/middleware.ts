@@ -3,6 +3,7 @@
  * 用于刷新 Auth Session
  */
 import { createServerClient } from '@supabase/ssr'
+import { authHref, practicePath } from '@/lib/auth/return-path'
 import { NextResponse, type NextRequest } from 'next/server'
 
 export async function updateSession(request: NextRequest) {
@@ -41,8 +42,9 @@ export async function updateSession(request: NextRequest) {
 
   // 不保护 /api/auth（避免循环重定向）
   // 不保护 (marketing) 和 (auth)
-  const { pathname } = request.nextUrl
-  const isProtected = pathname.startsWith('/dashboard') ||
+  const { pathname, searchParams } = request.nextUrl
+  const target = practicePath(pathname, searchParams)
+  const isProtected = target !== null || pathname.startsWith('/dashboard') ||
     pathname.startsWith('/conversation') ||
     pathname.startsWith('/hskk') ||
     pathname.startsWith('/shadowing') ||
@@ -51,8 +53,7 @@ export async function updateSession(request: NextRequest) {
     pathname.startsWith('/settings')
 
   if (!user && isProtected) {
-    const url = new URL('/login', request.url)
-    url.searchParams.set('redirect', pathname)
+    const url = new URL(authHref('/login', target), request.url)
     return NextResponse.redirect(url)
   }
 
