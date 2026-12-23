@@ -1,3 +1,4 @@
+import { authHref, readPracticeReturn } from '@/lib/auth/return-path'
 import Link from 'next/link'
 import { SignupForm } from '@/components/auth/signup-form'
 
@@ -5,7 +6,10 @@ export const metadata = {
   title: 'Create account'
 }
 
-export default function SignupPage() {
+export default async function SignupPage({ searchParams }: {
+  searchParams: Promise<{ redirect?: string | string[] }>
+}) {
+  const target = readPracticeReturn((await searchParams).redirect)
   return (
     <div className="mx-auto flex min-h-screen w-full max-w-md flex-col justify-center px-6 py-12">
       <div className="mb-8 text-center">
@@ -19,11 +23,11 @@ export default function SignupPage() {
       </div>
 
       <div className="space-y-6">
-        <SignupForm />
+        <SignupForm target={target} />
 
         <p className="text-center text-sm text-muted-foreground">
           Already have an account?{' '}
-          <Link href="/login" className="font-medium text-vermilion hover:underline">
+          <Link href={authHref('/login', target)} className="font-medium text-vermilion hover:underline">
             Sign in
           </Link>
         </p>
