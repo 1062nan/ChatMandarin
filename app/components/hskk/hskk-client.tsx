@@ -414,25 +414,24 @@ function LevelSelect({ tests, onSelect }: { tests: HSKKTestContent[]; onSelect: 
         {levels.map(level => {
           const testCount = tests.filter(t => t.level === level.id).length
           return (
-            <Card
+            <button
+              type="button"
               key={level.id}
-              className="cursor-pointer transition-shadow hover:shadow-md"
+              className="flex w-full items-center justify-between rounded-lg border bg-card p-6 text-left text-card-foreground shadow-sm transition-shadow hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vermilion focus-visible:ring-offset-2"
               onClick={() => onSelect(level.id)}
             >
-              <CardContent className="flex items-center justify-between p-6">
-                <div>
-                  <div className="mb-1 flex items-center gap-2">
-                    <h3 className="text-xl font-bold">{level.name}</h3>
-                    <span className="rounded-full bg-vermilion/10 px-2 py-0.5 text-xs font-medium text-vermilion">
-                      {level.difficultyLabel}
-                    </span>
-                  </div>
-                  <p className="text-muted-foreground">{level.description}</p>
-                  <p className="mt-1 text-xs text-muted-foreground">{testCount} practice sets available</p>
-                </div>
-                <ChevronRight className="h-6 w-6 text-muted-foreground" />
-              </CardContent>
-            </Card>
+              <span>
+                <span className="mb-1 flex items-center gap-2">
+                  <span className="text-xl font-bold">{level.name}</span>
+                  <span className="rounded-full bg-vermilion/10 px-2 py-0.5 text-xs font-medium text-vermilion">
+                    {level.difficultyLabel}
+                  </span>
+                </span>
+                <span className="block text-muted-foreground">{level.description}</span>
+                <span className="mt-1 block text-xs text-muted-foreground">{testCount} practice sets available</span>
+              </span>
+              <ChevronRight aria-hidden="true" className="h-6 w-6 shrink-0 text-muted-foreground" />
+            </button>
           )
         })}
       </div>
@@ -496,8 +495,43 @@ function RecordScreen({ title, icon, isRecording, audioLevel, onStart, onStop, o
 }) {
   const [ttsState, setTtsState] = useState<'loading' | 'ready' | 'playing' | 'done' | 'error'>(ttsText ? 'loading' : 'done')
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const playAttempt = useRef(0)
+  const autoplayTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const [ttsError, setTtsError] = useState('')
+
+  const cancelAutoplay = useCallback(() => {
+    if (autoplayTimer.current !== null) {
+      clearTimeout(autoplayTimer.current)
+      autoplayTimer.current = null
+    }
+  }, [])
+
+  // A media error means that the visible question is the usable fallback.
+  const handleAudioError = useCallback(() => {
+    cancelAutoplay()
+    playAttempt.current += 1
+    setTtsState('error')
+  }, [cancelAutoplay])
+
+  const playQuestion = useCallback((manual: boolean) => {
+    cancelAutoplay()
+    const audio = audioRef.current
+    if (!audio) {
+      handleAudioError()
+      return
+    }
+    const attempt = ++playAttempt.current
+    setTtsState('playing')
+    // Set playing before the promise settles. A late rejection must not undo
+    // an ended event, a real media error, another attempt or unmount.
+    void audio.play().catch(() => {
+      if (attempt !== playAttempt.current) return
+      if (manual) handleAudioError()
+      else setTtsState('ready') // Autoplay may be blocked; allow a manual retry.
+    })
+  }, [cancelAutoplay, handleAudioError])
+
   // 加载 TTS 音频
   useEffect(() => {
     if (!ttsText) {
@@ -506,6 +540,7 @@ function RecordScreen({ title, icon, isRecording, audioLevel, onStart, onStop, o
     }
 
     let cancelled = false
+    const audio = audioRef.current
     setTtsState('loading'); setTtsError('')
 
     async function fetchTTS() {
@@ -521,21 +556,14 @@ function RecordScreen({ title, icon, isRecording, audioLevel, onStart, onStop, o
 
         if (cancelled) return
 
-        if (data.audio) {
-          if (audioRef.current) {
-            audioRef.current.src = `data:audio/mp3;base64,${data.audio}`
-          }
+        if (data.audio && audio) {
+          audio.src = `data:audio/mp3;base64,${data.audio}`
           setTtsState('ready')
-          // 自动播放
-          setTimeout(() => {
-            if (audioRef.current && !cancelled) {
-              audioRef.current.play()
-                .then(() => setTtsState('playing'))
-                .catch(() => setTtsState('ready')) // 自动播放被拦截，显示手动播放按钮
-            }
+          autoplayTimer.current = setTimeout(() => {
+            if (!cancelled) playQuestion(false)
           }, 300)
         } else {
-          setTtsState('done')
+          setTtsState('error')
         }
       } catch (error) {
         if (!cancelled) { setTtsState('error'); setTtsError(error instanceof Error ? error.message : ttsErrorMessage(null)) }
@@ -543,21 +571,22 @@ function RecordScreen({ title, icon, isRecording, audioLevel, onStart, onStop, o
     }
 
     fetchTTS()
-    return () => { cancelled = true }
-  }, [ttsText])
+    return () => {
+      cancelled = true
+      cancelAutoplay()
+      playAttempt.current += 1
+      audio?.pause()
+    }
+  }, [ttsText, playQuestion, cancelAutoplay])
 
-  // 音频播放结束
   function handleAudioEnded() {
+    cancelAutoplay()
+    playAttempt.current += 1
     setTtsState('done')
   }
 
-  // 手动重播
   function replayAudio() {
-    if (audioRef.current) {
-      audioRef.current.play()
-        .then(() => setTtsState('playing'))
-        .catch(() => {})
-    }
+    if (!isRecording && ttsState !== 'playing') playQuestion(true)
   }
 
   // TTS 未完成时不允许录音
@@ -594,7 +623,9 @@ function RecordScreen({ title, icon, isRecording, audioLevel, onStart, onStop, o
             )}
             {ttsText && (ttsState === 'ready' || ttsState === 'playing' || ttsState === 'done') && (
               <button
+                type="button"
                 onClick={replayAudio}
+                disabled={isRecording || ttsState === 'playing'}
                 className="mt-3 flex items-center gap-1 text-sm text-vermilion hover:underline"
               >
                 <Volume2 className="h-4 w-4" />
@@ -658,7 +689,7 @@ function RecordScreen({ title, icon, isRecording, audioLevel, onStart, onStop, o
       </div>
 
       {/* 隐藏的 audio 元素 */}
-      <audio ref={audioRef} onEnded={handleAudioEnded} />
+      <audio ref={audioRef} onEnded={handleAudioEnded} onError={handleAudioError} />
     </div>
   )
 }
