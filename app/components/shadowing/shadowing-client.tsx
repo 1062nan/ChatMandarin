@@ -4,7 +4,7 @@ import { ttsErrorMessage } from '@/lib/audio/tts-error'
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { toast } from 'sonner'
 import { Mic, MicOff, Loader2, Volume2, ChevronRight, RotateCcw } from 'lucide-react'
-import { AudioRecorder } from '@/lib/audio/wav-encoder'
+import { AudioRecorder, RECORDING_CONVERSION_RETRY } from '@/lib/audio/wav-encoder'
 import { validateConversationWav } from '@/lib/audio/conversation-wav'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -107,8 +107,15 @@ export function ShadowingClient({ sentences, ttsVoice, initialSentenceId }: { se
   }, [current])
 
   const stopAndScore = useCallback(async () => {
-    const result = await audioRecorder.stop()
-    setIsRecording(false)
+    let result: Awaited<ReturnType<AudioRecorder['stop']>>
+    try {
+      result = await audioRecorder.stop()
+    } catch {
+      toast.error(RECORDING_CONVERSION_RETRY)
+      return
+    } finally {
+      setIsRecording(false)
+    }
     if (!result || result.blob.size < 1000 || result.duration < 0.3) {
       toast.error('录音太短或没收到声音，请检查麦克风权限后重试')
       return

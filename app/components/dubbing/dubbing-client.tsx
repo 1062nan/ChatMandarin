@@ -5,7 +5,7 @@ import { useState, useRef, useCallback, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import { toast } from 'sonner'
 import { Mic, MicOff, Loader2, Volume2, Film, ChevronRight, RotateCcw, Star, Home } from 'lucide-react'
-import { AudioRecorder } from '@/lib/audio/wav-encoder'
+import { AudioRecorder, RECORDING_CONVERSION_RETRY } from '@/lib/audio/wav-encoder'
 import { RecordingUpload } from '@/components/audio/recording-upload'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -118,8 +118,15 @@ export function DubbingClient({ clips, ttsVoice, allowed }: { clips: Clip[]; tts
   }, [selectedClip, lineIndex])
 
   const stopAndSubmit = useCallback(async (full: boolean) => {
-    const result = await audioRecorder.stop()
-    setIsRecording(false)
+    let result: Awaited<ReturnType<AudioRecorder['stop']>>
+    try {
+      result = await audioRecorder.stop()
+    } catch {
+      toast.error(RECORDING_CONVERSION_RETRY)
+      return
+    } finally {
+      setIsRecording(false)
+    }
     if (!result || result.blob.size < 1000 || result.duration < 0.3) {
       toast.error('录音太短或没收到声音，请检查麦克风权限后重试')
       return

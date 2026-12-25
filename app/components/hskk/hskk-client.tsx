@@ -4,7 +4,7 @@ import { ttsErrorMessage } from '@/lib/audio/tts-error'
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { toast } from 'sonner'
 import { Mic, MicOff, Loader2, Clock, Camera, BookOpen, MessageSquare, CheckCircle2, ChevronRight, RotateCcw, Volume2 } from 'lucide-react'
-import { AudioRecorder } from '@/lib/audio/wav-encoder'
+import { AudioRecorder, RECORDING_CONVERSION_RETRY } from '@/lib/audio/wav-encoder'
 import { RecordingUpload } from '@/components/audio/recording-upload'
 import { mergeHskkWavBlobs } from '@/lib/hskk/wav'
 import { Button } from '@/components/ui/button'
@@ -106,6 +106,10 @@ export function HSKKClient({ tests }: { tests: HSKKTestContent[] }) {
         return null
       }
       return result.blob
+    } catch {
+      setIsRecording(false)
+      toast.error(RECORDING_CONVERSION_RETRY)
+      return null
     } finally {
       recordingActionRef.current = false
     }
