@@ -4,7 +4,8 @@ import { useState, useRef, useEffect, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
 import { toast } from 'sonner'
 import { Mic, MicOff, Loader2, Volume2, AlertCircle, CheckCircle2, X, Sparkles } from 'lucide-react'
-import { AudioRecorder } from '@/lib/audio/wav-encoder'
+import { AudioRecorder, RECORDING_CONVERSION_RETRY } from '@/lib/audio/wav-encoder'
+import { MicHold } from '@/lib/audio/mic-hold'
 import { validateConversationWav } from '@/lib/audio/conversation-wav'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -31,7 +32,7 @@ interface ConversationClientProps {
   durationMinutes: number
 }
 
-type ConversationState = 'idle' | 'recording' | 'processing' | 'completed'
+type ConversationState = 'idle' | 'starting' | 'recording' | 'processing' | 'completed'
 
 export function ConversationClient({
   scenarioId,
@@ -51,6 +52,9 @@ export function ConversationClient({
   const [audioLevel, setAudioLevel] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [audioRecorder] = useState(() => new AudioRecorder())
+  const [micHold] = useState(() => new MicHold())
+  const recordButton = useRef<HTMLButtonElement>(null)
+  const silenceTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const lastRecording = useRef<Blob | null>(null)
   const submitting = useRef(false)
@@ -71,7 +75,13 @@ export function ConversationClient({
       setAudioLevel(level)
       if (level > maxLevelRef.current) maxLevelRef.current = level
     }
-  }, [audioRecorder])
+    return () => {
+      micHold.cancel()
+      if (silenceTimer.current) clearTimeout(silenceTimer.current)
+      audioRecorder.onAudioLevel = undefined
+      audioRecorder.cancel()
+    }
+  }, [audioRecorder, micHold])
 
   // 自动滚动到最新消息
   useEffect(() => {
@@ -116,19 +126,31 @@ export function ConversationClient({
   }, [scenarioId, hskLevel, correctionMode])
 
   // 开始录音
-  const handleStartRecording = useCallback(async () => {
-    if (!conversationId || state !== 'idle') return
+  const handleStartRecording = useCallback(async (input: number | 'space') => {
+    if (!conversationId || state !== 'idle' || isEnding) return
+    const attempt = micHold.begin(input)
+    if (!attempt) return
+    setState('starting')
     setError(null)
     maxLevelRef.current = 0
     silenceWarnedRef.current = false
 
     try {
       await audioRecorder.start()
+      if (!micHold.isActive(attempt)) return
+      if (!audioRecorder.recording) {
+        micHold.cancel()
+        setState('idle')
+        setError('Microphone did not start. Hold the microphone button again, or upload a WAV recording.')
+        return
+      }
+      micHold.ready(attempt)
       setState('recording')
 
       // 1.2 秒后如果一次都没收到音量 → 静默警告
-      setTimeout(() => {
+      silenceTimer.current = setTimeout(() => {
         if (
+          micHold.isActive(attempt) &&
           stateRef.current === 'recording' &&
           maxLevelRef.current < 0.01 &&
           !silenceWarnedRef.current
@@ -140,6 +162,9 @@ export function ConversationClient({
         }
       }, 1200)
     } catch (err) {
+      if (!micHold.isActive(attempt)) return
+      micHold.cancel()
+      setState('idle')
       const msg = (err as Error)?.message || ''
       console.error('[Conversation] start recording failed:', err)
       // 精准区分错误类型
@@ -153,13 +178,13 @@ export function ConversationClient({
         setError('系统没检测到麦克风。请插上耳机/麦克风后重试。')
       } else if (msg.includes('AudioWorklet') || msg.includes('worklet')) {
         toast.error('浏览器音频模块加载失败，请刷新页面重试。')
-        setError('音频模块加载失败，请打开 F12 Console 看错误，并刷新页面。')
+        setError('Microphone setup failed. Try refreshing the page, opening it in your device browser, or uploading a WAV recording.')
       } else {
         toast.error('录音启动失败：' + msg)
-        setError('录音启动失败：' + msg + '。请打开 F12 Console 查看详细错误。')
+        setError('Microphone could not start. Check microphone permissions and try again, or upload a WAV recording.')
       }
     }
-  }, [conversationId, state, audioRecorder])
+  }, [conversationId, state, isEnding, audioRecorder, micHold])
 
   const submitAudio = useCallback(async (blob: Blob) => {
     if (!conversationId || submitting.current) return
@@ -243,18 +268,23 @@ export function ConversationClient({
 
   // 停止录音 → 发送处理
   const handleStopRecording = useCallback(async () => {
-    if (state !== 'recording') return
+    setState('processing')
 
     let result: { blob: Blob; duration: number; diagnostics?: any } | null = null
     try {
       result = await audioRecorder.stop()
-    } catch (err) {
+    } catch {
       setState('idle')
-      toast.error('录音失败：' + (err as Error).message)
+      lastRecording.current = null
+      setError(RECORDING_CONVERSION_RETRY)
       return
     }
 
-    if (!result || result.blob.size < 1000 || result.duration < 0.3) {
+    if (!result) {
+      setState('idle')
+      return
+    }
+    if (result.blob.size < 1000 || result.duration < 0.3) {
       setState('idle')
       // 给出更有用的诊断
       const d = result?.diagnostics
@@ -281,10 +311,10 @@ export function ConversationClient({
     }
 
     await submitAudio(result.blob)
-  }, [state, audioRecorder, submitAudio])
+  }, [audioRecorder, submitAudio])
 
   const handleAudioUpload = async (file: File) => {
-    if (!conversationId || state !== 'idle' || isEnding) return
+    if (!conversationId || state !== 'idle' || isEnding || micHold.busy) return
     if (file.size > 8 * 1024 * 1024) {
       setError('Audio file is too large (maximum 8 MB).')
       return
@@ -315,6 +345,10 @@ export function ConversationClient({
   const handleEndConversation = useCallback(async () => {
     if (isEnding) return
     setIsEnding(true)
+    if (micHold.cancel()) {
+      audioRecorder.cancel()
+      setState('idle')
+    }
 
     try {
       if (conversationId) {
@@ -335,51 +369,52 @@ export function ConversationClient({
       toast.error('Could not save your progress. Please try again.')
       setIsEnding(false)
     }
-  }, [conversationId, isEnding, audioRecorder, router])
+  }, [conversationId, isEnding, audioRecorder, micHold, router])
 
-  // 取消录音
+  // Detach the gesture before cancelling or encoding: repeated/mismatched releases cannot submit.
   const handleCancelRecording = useCallback(() => {
+    if (!micHold.cancel()) return
+    if (silenceTimer.current) clearTimeout(silenceTimer.current)
     audioRecorder.cancel()
     setState('idle')
-  }, [audioRecorder])
+  }, [audioRecorder, micHold])
 
-  // 按住说话逻辑
-  const handleMouseDown = () => handleStartRecording()
-  const handleMouseUp = () => {
-    if (state === 'recording') handleStopRecording()
-  }
-  const handleMouseLeave = () => {
-    if (state === 'recording') handleStopRecording()
-  }
+  const finishHold = useCallback((input: number | 'space') => {
+    const phase = micHold.release(input)
+    if (!phase) return false
+    if (silenceTimer.current) clearTimeout(silenceTimer.current)
+    if (phase === 'starting') {
+      audioRecorder.cancel()
+      setState('idle')
+    } else {
+      void handleStopRecording()
+    }
+    return true
+  }, [audioRecorder, handleStopRecording, micHold])
 
-  // 键盘支持（空格键）
+  // The focused mic button works with Space, without stealing keys from other controls.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && state === 'idle' && !e.repeat && !(e.target instanceof HTMLElement && e.target.closest('button, input, textarea, select, a, [contenteditable]'))) {
-        e.preventDefault()
-        handleStartRecording()
-      }
+      if (e.code !== 'Space' || e.repeat || state !== 'idle') return
+      if (e.target !== recordButton.current &&
+        e.target instanceof HTMLElement &&
+        e.target.closest('button, input, textarea, select, a, [contenteditable]')) return
+      if (!conversationId || isEnding) return
+      e.preventDefault()
+      void handleStartRecording('space')
     }
     const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && state === 'recording') {
-        e.preventDefault()
-        handleStopRecording()
-      }
+      if (e.code === 'Space' && finishHold('space')) e.preventDefault()
     }
     window.addEventListener('keydown', handleKeyDown)
     window.addEventListener('keyup', handleKeyUp)
+    window.addEventListener('blur', handleCancelRecording)
     return () => {
       window.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('keyup', handleKeyUp)
+      window.removeEventListener('blur', handleCancelRecording)
     }
-  }, [state, handleStartRecording, handleStopRecording])
-
-  // 清理
-  useEffect(() => {
-    return () => {
-      audioRecorder.cancel()
-    }
-  }, [audioRecorder])
+  }, [state, conversationId, isEnding, handleStartRecording, finishHold, handleCancelRecording])
 
   const accuracyScore = meanMeasuredScores(messages.flatMap(message =>
     message.scores ? [message.scores.grammar, message.scores.word_choice] : []
@@ -485,21 +520,28 @@ export function ConversationClient({
 
             {/* 录音按钮 */}
             <button
-              onMouseDown={handleMouseDown}
-              onMouseUp={handleMouseUp}
-              onMouseLeave={handleMouseLeave}
-              onTouchStart={(e) => { e.preventDefault(); handleMouseDown() }}
-              onTouchEnd={(e) => { e.preventDefault(); handleMouseUp() }}
-              disabled={state === 'processing' || !conversationId}
+              ref={recordButton}
+              aria-label="Press and hold to speak"
+              onPointerDown={(event) => {
+                if (event.isPrimary && event.button === 0) void handleStartRecording(event.pointerId)
+              }}
+              onPointerUp={(event) => finishHold(event.pointerId)}
+              onPointerLeave={(event) => {
+                if (event.pointerType === 'mouse') finishHold(event.pointerId)
+              }}
+              onPointerCancel={(event) => {
+                if (micHold.owns(event.pointerId)) handleCancelRecording()
+              }}
+              disabled={state === 'processing' || !conversationId || isEnding}
               className={cn(
-                'flex h-16 w-16 items-center justify-center rounded-full shadow-lg transition-all',
+                'flex h-16 w-16 touch-none items-center justify-center rounded-full shadow-lg transition-all',
                 'disabled:cursor-not-allowed disabled:opacity-50',
                 state === 'idle' && 'bg-vermilion text-white hover:scale-105 hover:bg-vermilion-deep',
                 state === 'recording' && 'scale-110 bg-vermilion-deep text-white animate-pulse',
-                state === 'processing' && 'bg-muted text-muted-foreground'
+                (state === 'starting' || state === 'processing') && 'bg-muted text-muted-foreground'
               )}
             >
-              {state === 'processing' ? (
+              {state === 'starting' || state === 'processing' ? (
                 <Loader2 className="h-7 w-7 animate-spin" />
               ) : state === 'recording' ? (
                 <MicOff className="h-7 w-7" />
@@ -511,6 +553,7 @@ export function ConversationClient({
             {/* 提示文字 */}
             <p className="text-sm text-muted-foreground">
               {state === 'idle' && (conversationId ? 'Press and hold to speak (or spacebar)' : 'Loading...')}
+              {state === 'starting' && 'Waiting for microphone. Release to cancel.'}
               {state === 'recording' && 'Release to send'}
               {state === 'processing' && 'Processing your speech...'}
             </p>
@@ -537,7 +580,7 @@ export function ConversationClient({
             </div>
 
             {/* 取消按钮（录音中） */}
-            {state === 'recording' && (
+            {(state === 'starting' || state === 'recording') && (
               <Button
                 variant="ghost"
                 size="sm"
