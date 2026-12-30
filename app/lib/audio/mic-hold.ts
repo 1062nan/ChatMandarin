@@ -1,5 +1,5 @@
 // A hold owns startup only until its matching release, cancellation, or unmount.
-type HoldInput = number | 'space'
+type HoldInput = number | 'space' | 'toggle'
 type HoldPhase = 'starting' | 'recording'
 type Hold = { input: HoldInput; phase: HoldPhase }
 
