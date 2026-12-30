@@ -8,6 +8,7 @@ import { createConversation } from '@/lib/db/conversations'
 import { buildConversationPrompt } from '@/lib/ai/prompts'
 import { getConversationResponse } from '@/lib/ai/deepseek'
 import { synthesizeSpeech } from '@/lib/ai/volcengine-tts'
+import { quickOpening } from '@/lib/practice/quick-opening'
 import { checkVocabularyLevel } from '@/lib/ai/vocab-filter'
 
 export const runtime = 'nodejs'
@@ -65,6 +66,17 @@ export async function POST(request: NextRequest) {
       hskLevel,
       correctionMode
     })
+
+    const quick = quickOpening(scenario_id)
+    if (quick) {
+      return NextResponse.json({
+        conversation_id: conversation.id,
+        started_at: conversation.started_at,
+        opening_message: quick.opening,
+        opening_audio: null,
+        guided_opening: true,
+      })
+    }
 
     let openingMessage = ''
     let openingAudio: string | null = null

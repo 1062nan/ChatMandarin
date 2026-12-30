@@ -1,3 +1,4 @@
+import { QuickPracticeLink } from '@/components/conversation/quick-practice-link'
 import { GuidedLearningPath } from '@/components/lessons/guided-learning-path'
 import { guidedPathway } from '@/lib/lessons/pathway'
 import { GUIDED_LESSONS } from '@/lib/lessons/daily-plan'
@@ -28,45 +29,30 @@ export default async function DashboardPage() {
   const streak = profile.current_streak || 0
   const totalConv = profile.total_conversations || 0
 
-  // 获取学习路径
-  const { units, progress } = await getLearningPath(profile.id, hskLevel)
-
-  // 获取进度数组
-  const progressArr = Array.from(progress.values()).map(p => ({
-    unit_id: p.unit_id,
-    status: p.status,
-    best_score: p.best_score
-  }))
-
-  // 最近对话
-  const { data: recentConvs } = await supabase
-    .from('conversations')
-    .select('scenario, hsk_level, started_at, total_turns')
-    .eq('user_id', profile.id)
-    .gt('total_turns', 0)
-    .order('started_at', { ascending: false })
-    .limit(3)
-
-  // One server instant across both recall sources, including bounded legacy-card filtering.
-  const planNow=new Date()
-  const correctionSchedule=await collectCorrectionSchedule(
-    async (from,to)=>await supabase.from('mistakes').select('correct,explanation,next_review_at').eq('user_id',profile.id)
-      .lte('next_review_at',planNow.toISOString()).order('next_review_at').order('id').range(from,to),
-    async (from,to)=>await supabase.from('mistakes').select('correct,explanation,next_review_at').eq('user_id',profile.id)
-      .gt('next_review_at',planNow.toISOString()).order('next_review_at').order('id').range(from,to),
-    planNow,
-    async (from,to)=>await supabase.from('mistakes').select('correct,explanation,next_review_at').eq('user_id',profile.id)
-      .is('next_review_at',null).order('id').range(from,to),
-  )
-
-  // Read only the authenticated learner's schedule. A read error is not "not started".
-  const { data: guidedProgress, error: guidedError } = await supabase
-    .from('lesson_progress')
-    .select('lesson_id,next_review_at,review_count,last_summary')
-    .eq('user_id', profile.id)
-    .in('lesson_id', GUIDED_LESSONS.map(lesson=>lesson.id))
-  const dailyPlans = guidedPathway(guidedProgress, !!guidedError, planNow)
-  const focusPreference=await readFocusPreference(supabase,profile.id)
+  // All reads are owned by the same authenticated profile and do not depend on
+  // one another. Avoid a serial dashboard waterfall before showing the first CTA.
+  const planNow = new Date()
+  const [learningPath, recent, correctionSchedule, guided, focusPreference] = await Promise.all([
+    getLearningPath(profile.id, hskLevel),
+    supabase.from('conversations').select('scenario, hsk_level, started_at, total_turns')
+      .eq('user_id', profile.id).gt('total_turns', 0).order('started_at', { ascending: false }).limit(3),
+    collectCorrectionSchedule(
+      async (from,to)=>await supabase.from('mistakes').select('correct,explanation,next_review_at').eq('user_id',profile.id)
+        .lte('next_review_at',planNow.toISOString()).order('next_review_at').order('id').range(from,to),
+      async (from,to)=>await supabase.from('mistakes').select('correct,explanation,next_review_at').eq('user_id',profile.id)
+        .gt('next_review_at',planNow.toISOString()).order('next_review_at').order('id').range(from,to),
+      planNow,
+      async (from,to)=>await supabase.from('mistakes').select('correct,explanation,next_review_at').eq('user_id',profile.id)
+        .is('next_review_at',null).order('id').range(from,to),
+    ),
+    supabase.from('lesson_progress').select('lesson_id,next_review_at,review_count,last_summary')
+      .eq('user_id', profile.id).in('lesson_id', GUIDED_LESSONS.map(lesson=>lesson.id)),
+    readFocusPreference(supabase, profile.id),
+  ])
+  const { units, progress } = learningPath
+  const progressArr = Array.from(progress.values()).map(p=>({ unit_id:p.unit_id, status:p.status, best_score:p.best_score }))
+  const { data: recentConvs, error: recentError } = recent
+  const dailyPlans = guidedPathway(guided.data, !!guided.error, planNow)
   const speaking=focusPreference.status==='known'&&focusPreference.focus==='speaking'?await readSpeakingAvailability(supabase,profile.id,planNow):null
   const dailySession=planDailySession(dailyPlans,correctionSchedule,planNow,{preference:focusPreference,speaking})
 
@@ -83,6 +69,15 @@ export default async function DashboardPage() {
           {correctionSchedule.status==='known' && correctionSchedule.dueCount>0 ? ` · ${correctionSchedule.dueCount}${correctionSchedule.hasMoreDue?'+':''} 个错题待复习` : ''}
         </p>
       </div>
+
+      {totalConv === 0 && !recentError && recentConvs?.length === 0 && (
+        <section className="rounded-2xl border border-jade/40 bg-jade/5 p-5">
+          <p className="text-xs font-semibold uppercase tracking-wider text-jade">Begin speaking</p>
+          <h2 className="mt-1 text-xl font-bold">Say your first sentence in Mandarin</h2>
+          <p className="mt-2 text-sm text-muted-foreground">Try a restaurant mini-conversation. Read the example, tap record, and get feedback on what you say. No need to finish an entire lesson first.</p>
+          <QuickPracticeLink />
+        </section>
+      )}
 
       <GuidedLearningPath cards={dailyPlans} dailySession={dailySession} />
       <LearningFocusControl preference={focusPreference} />

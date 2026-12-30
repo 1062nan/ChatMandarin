@@ -207,22 +207,25 @@ function wavToPcm(wavBuffer: Buffer): Buffer {
 export async function recognizeSpeech(
   audioData: ArrayBuffer,
   format?: string,
-  sampleRate?: number
+  sampleRate?: number,
+  timeoutMs?: number
 ): Promise<ASRResult> {
   if (usesVoiceGateway()) {
     return callVoiceGateway<ASRResult>(
       '/v1/asr',
       new Uint8Array(audioData),
-      `audio/${format || 'wav'};rate=${sampleRate || 16000}`
+      `audio/${format || 'wav'};rate=${sampleRate || 16000}`,
+      timeoutMs
     )
   }
-  return recognizeSpeechDirect(audioData, format, sampleRate)
+  return recognizeSpeechDirect(audioData, format, sampleRate, timeoutMs)
 }
 
 async function recognizeSpeechDirect(
   audioData: ArrayBuffer,
   _format?: string,
-  _sampleRate?: number
+  _sampleRate?: number,
+  timeoutMs = 30000
 ): Promise<ASRResult> {
   if (!VOLC_ACCESS_KEY || !VOLC_APP_KEY) {
     throw new Error('VOLCENGINE_API_KEY or VOLCENGINE_APP_ID not configured')
@@ -284,11 +287,11 @@ async function recognizeSpeechDirect(
         try { ws.close() } catch {}
         reject(
           new Error(
-            `ASR timeout (30s, opened=${opened}, requestId=${requestId})`
+            `ASR timeout (${timeoutMs}ms, opened=${opened}, requestId=${requestId})`
           )
         )
       }
-    }, 30000)
+    }, timeoutMs)
 
     ws.on('unexpected-response', (req, res) => {
       if (!resolved) {

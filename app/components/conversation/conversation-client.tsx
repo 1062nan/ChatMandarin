@@ -10,6 +10,8 @@ import { validateConversationWav } from '@/lib/audio/conversation-wav'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { cn } from '@/lib/utils/cn'
+import { quickOpening } from '@/lib/practice/quick-opening'
+import { isFunnelStage, type FunnelStage } from '@/lib/practice/funnel'
 import { MicPermissionBanner } from '@/components/audio/mic-permission-banner'
 import type { MistakeEntry } from '@/lib/db/types'
 import { meanMeasuredScores, type TranscriptScores } from '@/lib/ai/conversation-feedback'
@@ -44,6 +46,17 @@ export function ConversationClient({
   durationMinutes
 }: ConversationClientProps) {
   const router = useRouter()
+  const quick = quickOpening(scenarioId)
+  const funnelSeen = useRef(new Set<FunnelStage>())
+  const report = useCallback((stage: FunnelStage) => {
+    if (funnelSeen.current.has(stage)) return
+    funnelSeen.current.add(stage)
+    // Best-effort and content-free, never blocks recording or saving.
+    void fetch('/api/practice/funnel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stage }), keepalive: true }).catch(() => {})
+  }, [])
+  const [startRetry, setStartRetry] = useState(0)
+  const [listening, setListening] = useState(false)
   const [state, setState] = useState<ConversationState>('idle')
   const [messages, setMessages] = useState<Message[]>([])
   const [conversationId, setConversationId] = useState<string | null>(null)
@@ -53,7 +66,6 @@ export function ConversationClient({
   const [error, setError] = useState<string | null>(null)
   const [audioRecorder] = useState(() => new AudioRecorder())
   const [micHold] = useState(() => new MicHold())
-  const recordButton = useRef<HTMLButtonElement>(null)
   const silenceTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const lastRecording = useRef<Blob | null>(null)
@@ -90,8 +102,12 @@ export function ConversationClient({
 
   // 开始对话
   useEffect(() => {
+    let cancelled = false
+    report('scene_opened')
     async function startConversation() {
       try {
+        setError(null)
+        setConversationId(null)
         const res = await fetch('/api/conversation/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -104,6 +120,8 @@ export function ConversationClient({
 
         if (!res.ok) throw new Error('Failed to start conversation')
         const data = await res.json()
+        if (cancelled) return
+        report('session_ready')
         setConversationId(data.conversation_id)
 
         // AI 开场白（从 API 返回）
@@ -115,21 +133,24 @@ export function ConversationClient({
 
         // 播放开场白语音
         if (data.opening_audio) {
-          setTimeout(() => playAudio(data.opening_audio), 300)
+          setTimeout(() => { if (!cancelled && stateRef.current === 'idle') void playAudio(data.opening_audio) }, 300)
         }
       } catch (err) {
-        setError('Failed to start conversation. Please refresh.')
+        if (!cancelled) { report('session_failed'); setError('Could not open the session. Try again below.') }
       }
     }
 
-    startConversation()
-  }, [scenarioId, hskLevel, correctionMode])
+    void startConversation()
+    return () => { cancelled = true }
+  }, [scenarioId, hskLevel, correctionMode, startRetry, report])
 
   // 开始录音
-  const handleStartRecording = useCallback(async (input: number | 'space') => {
+  const handleStartRecording = useCallback(async (input: number | 'space' | 'toggle') => {
     if (!conversationId || state !== 'idle' || isEnding) return
     const attempt = micHold.begin(input)
     if (!attempt) return
+    audioRef.current?.pause()
+    report('mic_requested')
     setState('starting')
     setError(null)
     maxLevelRef.current = 0
@@ -141,10 +162,12 @@ export function ConversationClient({
       if (!audioRecorder.recording) {
         micHold.cancel()
         setState('idle')
-        setError('Microphone did not start. Hold the microphone button again, or upload a WAV recording.')
+        report('mic_failed')
+        setError('Microphone did not start. Try again, or upload a WAV recording.')
         return
       }
       micHold.ready(attempt)
+      report('mic_ready')
       setState('recording')
 
       // 1.2 秒后如果一次都没收到音量 → 静默警告
@@ -156,8 +179,9 @@ export function ConversationClient({
           !silenceWarnedRef.current
         ) {
           silenceWarnedRef.current = true
+          report('mic_silent')
           toast.error(
-            '没收到麦克风声音。请检查浏览器地址栏左侧的麦克风权限，确认选择了正确的麦克风设备。'
+            'No sound yet. Check your microphone and speak a little louder.'
           )
         }
       }, 1200)
@@ -169,26 +193,28 @@ export function ConversationClient({
       console.error('[Conversation] start recording failed:', err)
       // 精准区分错误类型
       if (msg.includes('permission') || msg.includes('denied') || msg.includes('NotAllowed')) {
-        toast.error('麦克风权限被拒绝。请到浏览器地址栏左侧 🔒 改权限。')
+        report('mic_denied')
+        toast.error('Microphone permission denied.')
         setError(
-          '麦克风权限被拒绝。请点击浏览器地址栏左侧 🔒 图标 → 允许麦克风 → 刷新页面。'
+          'Allow microphone access in your browser’s site settings, then try again.'
         )
       } else if (msg.includes('NotFound')) {
-        toast.error('没找到麦克风设备。')
-        setError('系统没检测到麦克风。请插上耳机/麦克风后重试。')
+        report('mic_failed')
+        setError('No microphone found. Connect a microphone or upload a WAV recording.')
       } else if (msg.includes('AudioWorklet') || msg.includes('worklet')) {
-        toast.error('浏览器音频模块加载失败，请刷新页面重试。')
+        report('mic_failed')
         setError('Microphone setup failed. Try refreshing the page, opening it in your device browser, or uploading a WAV recording.')
       } else {
-        toast.error('录音启动失败：' + msg)
+        report('mic_failed')
         setError('Microphone could not start. Check microphone permissions and try again, or upload a WAV recording.')
       }
     }
-  }, [conversationId, state, isEnding, audioRecorder, micHold])
+  }, [conversationId, state, isEnding, audioRecorder, micHold, report])
 
   const submitAudio = useCallback(async (blob: Blob) => {
     if (!conversationId || submitting.current) return
     submitting.current = true
+    report('audio_prepared')
     lastRecording.current = blob
     setError(null)
     setState('processing')
@@ -202,6 +228,7 @@ export function ConversationClient({
       formData.append('hsk_level', String(hskLevel))
       formData.append('correction_mode', correctionMode)
 
+      report('turn_submitted')
       const requestStart = performance.now()
       const res = await fetch('/api/conversation/turn', {
         method: 'POST',
@@ -215,11 +242,13 @@ export function ConversationClient({
           router.push('/settings')
           return
         }
+        report(isFunnelStage(errData.stage) ? errData.stage : 'turn_failed')
         throw new Error(errData.error || 'Failed to process speech')
       }
 
       const data = await res.json()
 
+      report('turn_ready')
       lastRecording.current = null
       const requestMs = Math.round(performance.now() - requestStart)
       if (data.timing) console.info('[conversation-timing]', JSON.stringify({ ...data.timing, turn: turnIndex + 1, request_ms: requestMs, playback_start_ms: null }))
@@ -246,9 +275,10 @@ export function ConversationClient({
       // 播放 AI 音频
       if (data.ai_audio) {
         playAudio(data.ai_audio).then(started => {
+          report(started ? 'audio_played' : 'audio_unavailable')
           if (data.timing) console.info('[conversation-playback-timing]', JSON.stringify({ turn: turnIndex + 1, playback_start_ms: started ? Math.round(performance.now() - requestStart) : null }))
         })
-      }
+      } else { report('audio_unavailable') }
 
       // 对话完成
       if (data.conversation_complete) {
@@ -261,10 +291,11 @@ export function ConversationClient({
         toast(data.encouragement, { icon: '💡' })
       }
     } catch (err) {
+      report('turn_failed')
       setState('idle')
       setError((err as Error).message || 'Something went wrong. Please try again.')
     } finally { submitting.current = false }
-  }, [conversationId, turnIndex, scenarioId, hskLevel, correctionMode, router])
+  }, [conversationId, turnIndex, scenarioId, hskLevel, correctionMode, router, report])
 
   // 停止录音 → 发送处理
   const handleStopRecording = useCallback(async () => {
@@ -276,6 +307,7 @@ export function ConversationClient({
     } catch {
       setState('idle')
       lastRecording.current = null
+      report('audio_invalid')
       setError(RECORDING_CONVERSION_RETRY)
       return
     }
@@ -288,11 +320,12 @@ export function ConversationClient({
       setState('idle')
       // 给出更有用的诊断
       const d = result?.diagnostics
+      report('audio_invalid')
       if (d?.chunks === 0) {
-        toast.error('麦克风没有声音输入。请检查麦克风权限和设备。')
+        toast.error('No audio was captured. Check your microphone and permissions.')
         console.error('[AudioRecorder] 0 chunks received', d)
       } else if (result && result.duration < 0.3) {
-        toast.error(`录音太短（${Math.round(result.duration * 1000)}ms）。请按住按钮多说一会儿。`)
+        toast.error('Recording too short. Say the full sentence, then stop.')
       } else {
         toast.error('Recording too short. Please try again.')
         console.error('[AudioRecorder] small blob', d)
@@ -303,15 +336,13 @@ export function ConversationClient({
     // 整段音量都很低 → 静音检测
     if (maxLevelRef.current < 0.01) {
       setState('idle')
-      toast.error(
-        '麦克风未检测到声音输入。请检查：1) 浏览器地址栏左侧 🔒 麦克风权限；' +
-          '2) 系统是否选对了麦克风设备；3) 麦克风是否被静音。'
-      )
+      report('mic_silent')
+      toast.error('No sound detected. Check that the microphone is connected, allowed and not muted.')
       return
     }
 
     await submitAudio(result.blob)
-  }, [audioRecorder, submitAudio])
+  }, [audioRecorder, submitAudio, report])
 
   const handleAudioUpload = async (file: File) => {
     if (!conversationId || state !== 'idle' || isEnding || micHold.busy) return
@@ -379,7 +410,7 @@ export function ConversationClient({
     setState('idle')
   }, [audioRecorder, micHold])
 
-  const finishHold = useCallback((input: number | 'space') => {
+  const finishHold = useCallback((input: number | 'space' | 'toggle') => {
     const phase = micHold.release(input)
     if (!phase) return false
     if (silenceTimer.current) clearTimeout(silenceTimer.current)
@@ -392,29 +423,42 @@ export function ConversationClient({
     return true
   }, [audioRecorder, handleStopRecording, micHold])
 
-  // The focused mic button works with Space, without stealing keys from other controls.
+  // One click starts capture. A second click stops and submits. Releasing a
+  // finger during the browser permission prompt no longer cancels startup.
+  const toggleRecording = useCallback(() => {
+    if (state === 'idle' && !listening) void handleStartRecording('toggle')
+    else if (state === 'recording') finishHold('toggle')
+  }, [state, listening, handleStartRecording, finishHold])
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat || state !== 'idle') return
-      if (e.target !== recordButton.current &&
-        e.target instanceof HTMLElement &&
+      if (e.code !== 'Space' || e.repeat || !conversationId || isEnding) return
+      if (e.target instanceof HTMLElement &&
         e.target.closest('button, input, textarea, select, a, [contenteditable]')) return
-      if (!conversationId || isEnding) return
+      if (state !== 'idle' && state !== 'recording') return
       e.preventDefault()
-      void handleStartRecording('space')
-    }
-    const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && finishHold('space')) e.preventDefault()
+      toggleRecording()
     }
     window.addEventListener('keydown', handleKeyDown)
-    window.addEventListener('keyup', handleKeyUp)
-    window.addEventListener('blur', handleCancelRecording)
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown)
-      window.removeEventListener('keyup', handleKeyUp)
-      window.removeEventListener('blur', handleCancelRecording)
-    }
-  }, [state, conversationId, isEnding, handleStartRecording, finishHold, handleCancelRecording])
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [state, conversationId, isEnding, toggleRecording])
+
+  async function listenToExample(text: string) {
+    if (listening || state !== 'idle') return
+    setListening(true)
+    try {
+      const res = await fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }) })
+      if (!res.ok) throw new Error('Audio unavailable')
+      const data = await res.json()
+      if (stateRef.current !== 'idle') return
+      if (!data.audio || !(await playAudio(data.audio))) throw new Error('Playback unavailable')
+      report('audio_played')
+    } catch {
+      report('audio_unavailable')
+      toast.info('Audio could not play. You can still read and speak the example.')
+    } finally { setListening(false) }
+  }
 
   const accuracyScore = meanMeasuredScores(messages.flatMap(message =>
     message.scores ? [message.scores.grammar, message.scores.word_choice] : []
@@ -443,6 +487,22 @@ export function ConversationClient({
           {isEnding ? 'Saving...' : 'End'}
         </Button>
       </div>
+
+      {quick && turnIndex === 0 && (
+        <section aria-label="First sentence guide" className="mb-4 rounded-xl border border-jade/30 bg-jade/5 p-4">
+          <p className="text-xs font-semibold uppercase tracking-wider text-jade">Your first 30 seconds</p>
+          <p className="mt-2 text-sm text-muted-foreground">Tutor: {quick.openingEn}</p>
+          <p className="mt-2 text-xs font-semibold">Try saying:</p>
+          <p className="text-xl font-semibold" lang="zh-CN">{quick.reply}</p>
+          <p className="text-sm">{quick.pinyin}</p>
+          <p className="text-sm text-muted-foreground">{quick.meaning}</p>
+          <Button variant="outline" size="sm" className="mt-3" disabled={listening || state !== 'idle'}
+            onClick={() => void listenToExample(quick.reply)}>
+            <Volume2 className="h-4 w-4" /> {listening ? 'Loading audio…' : 'Listen to example'}
+          </Button>
+          <p className="mt-2 text-xs text-muted-foreground">Tap Start recording, allow microphone access, say the sentence, then tap Stop &amp; send. Continue freely after the first reply.</p>
+        </section>
+      )}
 
       {/* 消息列表 */}
       <div className="flex-1 space-y-4 overflow-y-auto pb-4">
@@ -481,6 +541,7 @@ export function ConversationClient({
         <div className="mb-4 flex items-center gap-2 rounded-lg bg-destructive/10 p-3 text-sm text-destructive">
           <AlertCircle className="h-4 w-4 shrink-0" />
           <div><p>{error}</p>
+            {!conversationId && <Button variant="outline" size="sm" className="mt-2" onClick={() => setStartRetry(value => value + 1)}>Retry session</Button>}
             {lastRecording.current && state === 'idle' && !isEnding && <Button variant="outline" size="sm" className="mt-2" onClick={() => { if (lastRecording.current) void submitAudio(lastRecording.current) }}>Retry last recording</Button>}
           </div>
         </div>
@@ -512,7 +573,7 @@ export function ConversationClient({
                 </div>
                 {audioLevel < 0.01 && (
                   <p className="text-xs text-vermilion animate-pulse">
-                    ⚠️ 麦克风没收到声音，请检查浏览器权限和设备
+                    No sound yet. Check microphone access.
                   </p>
                 )}
               </div>
@@ -520,19 +581,9 @@ export function ConversationClient({
 
             {/* 录音按钮 */}
             <button
-              ref={recordButton}
-              aria-label="Press and hold to speak"
-              onPointerDown={(event) => {
-                if (event.isPrimary && event.button === 0) void handleStartRecording(event.pointerId)
-              }}
-              onPointerUp={(event) => finishHold(event.pointerId)}
-              onPointerLeave={(event) => {
-                if (event.pointerType === 'mouse') finishHold(event.pointerId)
-              }}
-              onPointerCancel={(event) => {
-                if (micHold.owns(event.pointerId)) handleCancelRecording()
-              }}
-              disabled={state === 'processing' || !conversationId || isEnding}
+              aria-label={state === 'recording' ? 'Stop and send recording' : 'Start recording'}
+              onClick={toggleRecording}
+              disabled={state === 'processing' || state === 'starting' || !conversationId || isEnding || listening}
               className={cn(
                 'flex h-16 w-16 touch-none items-center justify-center rounded-full shadow-lg transition-all',
                 'disabled:cursor-not-allowed disabled:opacity-50',
@@ -552,10 +603,11 @@ export function ConversationClient({
 
             {/* 提示文字 */}
             <p className="text-sm text-muted-foreground">
-              {state === 'idle' && (conversationId ? 'Press and hold to speak (or spacebar)' : 'Loading...')}
-              {state === 'starting' && 'Waiting for microphone. Release to cancel.'}
-              {state === 'recording' && 'Release to send'}
-              {state === 'processing' && 'Processing your speech...'}
+              {state === 'idle' && (conversationId ? 'Tap to start recording' : 'Preparing your conversation…')}
+              {state === 'starting' && 'Waiting for microphone permission…'}
+              {state === 'recording' && 'Tap to stop & send'}
+              {state === 'processing' && 'Preparing your recording and waiting for your tutor…'}
+              {state === 'idle' && turnIndex > 0 && ' • Your last practice turn is saved.'}
             </p>
 
             <div className="text-center text-sm">

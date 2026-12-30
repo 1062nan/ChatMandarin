@@ -31,7 +31,8 @@ function gatewayUrls(): string[] {
 export async function callVoiceGateway<T>(
   path: '/v1/asr' | '/v1/tts',
   body: Uint8Array,
-  contentType: string
+  contentType: string,
+  totalTimeoutMs?: number
 ): Promise<T> {
   const secret = process.env.VOICE_GATEWAY_SECRET
   const urls = gatewayUrls()
@@ -39,7 +40,14 @@ export async function callVoiceGateway<T>(
   if (urls.length === 0) throw new Error('Voice gateway URL is not configured')
 
   let lastError: Error | undefined
-  for (const baseUrl of urls) {
+  const deadline = totalTimeoutMs === undefined ? null : Date.now() + totalTimeoutMs
+  for (const [index, baseUrl] of urls.entries()) {
+    const remaining = deadline === null ? 35_000 : deadline - Date.now()
+    if (remaining <= 0) break
+    // Preserve a fallback window rather than allowing two 35s attempts on
+    // a conversation function with a 60s total runtime.
+    const attemptTimeout = deadline === null ? 35_000 : Math.max(1, Math.min(35_000,
+      index === urls.length - 1 ? remaining : Math.floor(remaining * 2 / 3)))
     try {
       const timestamp = Math.floor(Date.now() / 1000).toString()
       const nonce = randomUUID()
@@ -55,7 +63,7 @@ export async function callVoiceGateway<T>(
           'x-voice-signature': signature,
         },
         body: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer,
-        signal: AbortSignal.timeout(35_000),
+        signal: AbortSignal.timeout(attemptTimeout),
       })
 
       const result = await response.json().catch(() => null) as T | { error?: string } | null

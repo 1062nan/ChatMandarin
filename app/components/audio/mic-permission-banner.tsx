@@ -37,7 +37,7 @@ export function MicPermissionBanner({ className }: Props) {
     return (
       <Card className={cn('border-jade/40 bg-jade/5', className)}>
         <CardContent className="flex items-center gap-3 p-3">
-          <span className="text-sm">✓ 麦克风权限已授权</span>
+          <span className="text-sm">✓ Microphone access granted</span>
         </CardContent>
       </Card>
     )
@@ -58,24 +58,24 @@ export function MicPermissionBanner({ className }: Props) {
           <div className="text-sm">
             {effective === 'denied' ? (
               <>
-                <p className="font-medium text-vermilion">麦克风权限被拒绝</p>
+                <p className="font-medium text-vermilion">Microphone access denied</p>
                 <p className="mt-1 text-muted-foreground">
-                  请点击浏览器地址栏最左侧的 🔒 / 麦克风 图标，把麦克风权限改为
-                  <strong>「允许」</strong>，然后刷新页面。
+                  Open the microphone or site-settings icon beside the address bar. Set microphone access to
+                  <strong> Allow </strong> and try again.
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Chrome: 地址栏左侧图标 → 网站设置 → 麦克风 → 允许
+                  Chrome: Site settings → Microphone → Allow
                   <br />
-                  Safari: 偏好设置 → 网站 → 麦克风
+                  Safari: Settings → Websites → Microphone
                   <br />
-                  Edge: 地址栏左侧图标 → 网站权限 → 麦克风
+                  Edge: Site permissions → Microphone
                 </p>
               </>
             ) : (
               <>
-                <p className="font-medium">麦克风权限未授权</p>
+                <p className="font-medium">Microphone access is not enabled yet</p>
                 <p className="mt-1 text-muted-foreground">
-                  点击下方按钮授权麦克风，才能开始录音练习。
+                  Allow microphone access when prompted, or check access now.
                 </p>
               </>
             )}
@@ -90,7 +90,7 @@ export function MicPermissionBanner({ className }: Props) {
             className="self-start"
           >
             <RefreshCw className={cn('h-3.5 w-3.5', testing && 'animate-spin')} />
-            {testing ? '请求中...' : '授权麦克风'}
+            {testing ? 'Requesting…' : 'Allow microphone'}
           </Button>
         )}
       </CardContent>

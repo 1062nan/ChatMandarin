@@ -39,7 +39,8 @@ export async function synthesizeSpeech(
   text: string,
   voiceType: VoiceType = 'BV700_streaming',
   speedRatio: number = 1.0,
-  encoding: 'mp3' | 'wav' | 'pcm' | 'ogg_opus' = 'mp3'
+  encoding: 'mp3' | 'wav' | 'pcm' | 'ogg_opus' = 'mp3',
+  timeoutMs?: number
 ): Promise<TTSResult> {
   // Keep existing internal caller truncation consistent across direct/gateway modes.
   if (!text || text.trim().length === 0) throw new Error('TTS text is empty')
@@ -49,7 +50,8 @@ export async function synthesizeSpeech(
     const result = await callVoiceGateway<{ audioBase64: string; duration: number }>(
       '/v1/tts',
       encoded,
-      'application/json'
+      'application/json',
+      timeoutMs
     )
     return {
       audioBase64: result.audioBase64,
@@ -68,6 +70,7 @@ export async function synthesizeSpeech(
   }, async observe => {
   const response = await fetch(TTS_ENDPOINT, {
     method: 'POST',
+    ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
     headers: {
       'Content-Type': 'application/json',
       'x-api-key': VOLC_API_KEY

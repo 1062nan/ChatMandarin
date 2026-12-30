@@ -56,18 +56,21 @@ export interface HSKKScoreResponse {
 export async function getConversationResponse(
   systemPrompt: string,
   messages: ChatMessage[],
-  options?: { temperature?: number; maxTokens?: number }
+  options?: { temperature?: number; maxTokens?: number; timeoutMs?: number }
 ): Promise<ConversationResponse> {
   if (!DEEPSEEK_API_KEY) {
     throw new Error('DEEPSEEK_API_KEY is not configured')
   }
 
+  // Keep a single budget across the initial request and any empty-response retry.
+  const signal = options?.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs)
   const callDeepSeek = async (useJsonMode: boolean) => observeProviderAttempt({
     provider: 'deepseek', operation: 'conversation', transport: 'direct',
     endpointClass: endpointClass(DEEPSEEK_BASE_URL, 'api.deepseek.com'), resource: 'deepseek-chat',
   }, async observe => {
     const response = await fetch(`${DEEPSEEK_BASE_URL}/v1/chat/completions`, {
       method: 'POST',
+      ...(signal ? { signal } : {}),
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${DEEPSEEK_API_KEY}`,

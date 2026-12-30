@@ -34,6 +34,7 @@ import { analyzeAudio } from '@/lib/audio/analyze'
 import { getSubscriptionContext } from '@/lib/subscription/tier'
 import { conversationFingerprint, reserveConversation, finishConversation, failConversation } from '@/lib/db/conversation-submission'
 import { validateAudioFile } from '@/lib/practice/request'
+import { quickOpening } from '@/lib/practice/quick-opening'
 import { validateConversationWav } from '@/lib/audio/conversation-wav'
 
 export const runtime = 'nodejs'
@@ -149,7 +150,7 @@ export async function POST(request: NextRequest) {
     let userText: string
     try {
       const stageStart = performance.now()
-      const asrResult = await recognizeSpeech(audioBuffer, audioFormat, 16000)
+      const asrResult = await recognizeSpeech(audioBuffer, audioFormat, 16000, 18_000)
       timing.asr_ms = Math.round(performance.now() - stageStart)
       userText = asrResult.text
       console.log('[conversation/turn] ASR completed:', {
@@ -159,7 +160,7 @@ export async function POST(request: NextRequest) {
     } catch (asrError) {
       console.error('ASR failed:', asrError)
       return NextResponse.json(
-        { error: 'Speech recognition failed. Please try again.' },
+        { error: 'Speech recognition failed. Please try again.', stage: 'asr_failed' },
         { status: 500 }
       )
     }
@@ -170,13 +171,14 @@ export async function POST(request: NextRequest) {
         return NextResponse.json(
           {
             error:
-              '录音中没检测到声音。请检查麦克风是否正确选择、并允许浏览器使用麦克风。',
+              'No sound detected. Check your microphone permissions and input device.',
+            stage: 'no_speech',
           },
           { status: 422 }
         )
       }
       return NextResponse.json(
-        { error: 'Could not understand audio. Please try again.' },
+        { error: 'Could not understand audio. Please try again.', stage: 'no_speech' },
         { status: 422 }
       )
     }
@@ -188,6 +190,10 @@ export async function POST(request: NextRequest) {
       { role: 'user' as const, content: turn.user_text || '' },
       { role: 'assistant' as const, content: turn.ai_text || '' }
     ]).flat()
+
+    // Match the curated opener seen by the learner, not a second invented greeting.
+    const quick = quickOpening(scenarioId)
+    if (history.length === 0 && quick) chatMessages.unshift({ role: 'assistant', content: quick.opening })
 
     // 添加当前轮
     chatMessages.push({ role: 'user', content: userText })
@@ -205,12 +211,12 @@ export async function POST(request: NextRequest) {
     let aiResponse
     try {
       const stageStart = performance.now()
-      aiResponse = await getConversationResponse(systemPrompt, chatMessages)
+      aiResponse = await getConversationResponse(systemPrompt, chatMessages, { timeoutMs: 18_000 })
       timing.reply_ms = Math.round(performance.now() - stageStart)
     } catch (llmError) {
       console.error('DeepSeek failed:', llmError)
       return NextResponse.json(
-        { error: 'AI response failed', details: (llmError as Error).message },
+        { error: 'The tutor could not reply. Retry your recording.', stage: 'reply_failed' },
         { status: 500 }
       )
     }
@@ -222,7 +228,7 @@ export async function POST(request: NextRequest) {
     let aiAudioBase64: string | null = null
     const ttsStart = performance.now()
     try {
-      const ttsResult = await synthesizeSpeech(aiResponse.reply, profile.tts_voice_type as any || 'BV700_streaming')
+      const ttsResult = await synthesizeSpeech(aiResponse.reply, profile.tts_voice_type as any || 'BV700_streaming', 1, 'mp3', 6_000)
       aiAudioBase64 = ttsResult.audioBase64
     } catch (ttsError) {
       console.error('TTS failed:', ttsError)
@@ -254,7 +260,7 @@ export async function POST(request: NextRequest) {
 
     } catch (dbError) {
       console.error('Database save failed:', dbError)
-      return NextResponse.json({ error: 'Could not save your practice. Please try again.' }, { status: 500 })
+      return NextResponse.json({ error: 'Could not save your practice. Please retry your recording.', stage: 'save_failed' }, { status: 500 })
     }
 
     const warnings: string[] = []
@@ -286,7 +292,7 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     console.error('Conversation turn failed:', error)
     return NextResponse.json(
-      { error: 'Internal server error', details: (error as Error).message },
+      { error: 'Could not process your practice. Please retry.', stage: 'turn_failed' },
       { status: 500 }
     )
   } finally {
