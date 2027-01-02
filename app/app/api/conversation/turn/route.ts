@@ -36,6 +36,7 @@ import { conversationFingerprint, reserveConversation, finishConversation, failC
 import { validateAudioFile } from '@/lib/practice/request'
 import { quickOpening } from '@/lib/practice/quick-opening'
 import { validateConversationWav } from '@/lib/audio/conversation-wav'
+import { queueConversationPerf, type PerfStage, type PerfOutcome } from '@/lib/practice/conversation-perf'
 
 export const runtime = 'nodejs'
 export const maxDuration = 60
@@ -44,7 +45,14 @@ export async function POST(request: NextRequest) {
   const startTime = Date.now()
   const measuredStart = performance.now()
   let activeLease: { profileId: string; conversationId: string; turnIndex: number; lease: string } | null = null
+  let perfOutcome: PerfOutcome | undefined
+  const observed = new Set<PerfStage>()
   const timing = { auth_ms: 0, profile_ms: 0, context_ms: 0, quota_scenario_ms: 0, asr_ms: 0, reply_ms: 0, tts_ms: 0, persistence_ms: 0, server_ms: 0 }
+
+  function mark(stage: PerfStage, started: number) {
+    timing[stage] = Math.round(performance.now() - started)
+    observed.add(stage)
+  }
 
   try {
     const authStart = performance.now()
@@ -52,7 +60,7 @@ export async function POST(request: NextRequest) {
     const supabase = await createSupabaseServerClient()
     const { data: { user } } = await supabase.auth.getUser()
 
-    timing.auth_ms = Math.round(performance.now() - authStart)
+    mark('auth_ms', authStart)
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
@@ -81,7 +89,7 @@ export async function POST(request: NextRequest) {
       .eq('auth_id', user.id)
       .single()
 
-    timing.profile_ms = Math.round(performance.now() - profileStart)
+    mark('profile_ms', profileStart)
     if (!profile) {
       return NextResponse.json({ error: 'Profile not found' }, { status: 404 })
     }
@@ -89,7 +97,7 @@ export async function POST(request: NextRequest) {
     // Use protected settings and history, never the client-editable legacy rows.
     const contextStart = performance.now()
     const context = await getConversationContext(conversationId, profile.id)
-    timing.context_ms = Math.round(performance.now() - contextStart)
+    mark('context_ms', contextStart)
     if (!context) return NextResponse.json({ error: 'Please start a new conversation.' }, { status: 409 })
     const { session: conv, turns: history } = context
     const existingTurn = history.find(turn => turn.turn_index === turnIndex)
@@ -111,7 +119,7 @@ export async function POST(request: NextRequest) {
       reserveConversation(supabase, profile.id, conversationId, turnIndex, conversationFingerprint(audioBuffer), audioDurationSeconds),
       supabase.from('scenarios').select('*').eq('id', scenarioId).eq('is_active', true).single(),
     ])
-    timing.quota_scenario_ms = Math.round(performance.now() - quotaScenarioStart)
+    mark('quota_scenario_ms', quotaScenarioStart)
     if (reservationResult.status === 'rejected') throw reservationResult.reason
     const reservation = reservationResult.value
     if (reservation.state === 'completed' && reservation.turn_data) return NextResponse.json(turnResponse(reservation.turn_data, null))
@@ -123,6 +131,7 @@ export async function POST(request: NextRequest) {
     }
     if (reservation.state !== 'reserved' || !reservation.lease_token) throw new Error('Invalid conversation lease')
     activeLease = { profileId: profile.id, conversationId, turnIndex, lease: reservation.lease_token }
+    perfOutcome = 'turn_failed'
     if (scenarioRead.status === 'rejected') throw scenarioRead.reason
     const scenarioResult = scenarioRead.value
 
@@ -148,24 +157,25 @@ export async function POST(request: NextRequest) {
     })
 
     let userText: string
+    const asrStart = performance.now()
     try {
-      const stageStart = performance.now()
       const asrResult = await recognizeSpeech(audioBuffer, audioFormat, 16000, 18_000)
-      timing.asr_ms = Math.round(performance.now() - stageStart)
       userText = asrResult.text
       console.log('[conversation/turn] ASR completed:', {
         textLength: userText.length,
         confidence: asrResult.confidence,
       })
     } catch (asrError) {
+      perfOutcome = 'asr_failed'
       console.error('ASR failed:', asrError)
       return NextResponse.json(
         { error: 'Speech recognition failed. Please try again.', stage: 'asr_failed' },
         { status: 500 }
       )
-    }
+    } finally { mark('asr_ms', asrStart) }
 
     if (!userText || userText.trim().length === 0) {
+      perfOutcome = 'no_speech'
       // 根据音频诊断给出更精准的错误
       if (audioDiag.silent) {
         return NextResponse.json(
@@ -209,17 +219,17 @@ export async function POST(request: NextRequest) {
     })
 
     let aiResponse
+    const replyStart = performance.now()
     try {
-      const stageStart = performance.now()
       aiResponse = await getConversationResponse(systemPrompt, chatMessages, { timeoutMs: 18_000 })
-      timing.reply_ms = Math.round(performance.now() - stageStart)
     } catch (llmError) {
+      perfOutcome = 'reply_failed'
       console.error('DeepSeek failed:', llmError)
       return NextResponse.json(
         { error: 'The tutor could not reply. Retry your recording.', stage: 'reply_failed' },
         { status: 500 }
       )
-    }
+    } finally { mark('reply_ms', replyStart) }
 
     // Only learner transcript corrections belong in feedback and the journal.
     // Vocabulary used by the tutor must never be attributed to the learner.
@@ -235,7 +245,7 @@ export async function POST(request: NextRequest) {
       // TTS 失败不阻断流程（用户还能看文字）
     }
 
-    timing.tts_ms = Math.round(performance.now() - ttsStart)
+    mark('tts_ms', ttsStart)
 
     // 10. 保存到数据库
     const latencyMs = Date.now() - startTime
@@ -259,6 +269,8 @@ export async function POST(request: NextRequest) {
       activeLease = null
 
     } catch (dbError) {
+      mark('persistence_ms', persistenceStart)
+      perfOutcome = 'save_failed'
       console.error('Database save failed:', dbError)
       return NextResponse.json({ error: 'Could not save your practice. Please retry your recording.', stage: 'save_failed' }, { status: 500 })
     }
@@ -280,8 +292,10 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    timing.persistence_ms = Math.round(performance.now() - persistenceStart)
-    timing.server_ms = Math.round(performance.now() - measuredStart)
+    mark('persistence_ms', persistenceStart)
+    mark('server_ms', measuredStart)
+    // A replay is not a new saved practice or a fresh latency sample.
+    perfOutcome = savedTurn.duplicate ? undefined : aiAudioBase64 ? 'saved' : 'saved_without_audio'
     // 11. 返回结果
     return NextResponse.json({
       ...turnResponse(savedTurn, savedTurn.duplicate ? null : aiAudioBase64),
@@ -299,6 +313,14 @@ export async function POST(request: NextRequest) {
     if (activeLease) {
       try { await failConversation(activeLease.profileId, activeLease.conversationId, activeLease.turnIndex, activeLease.lease) }
       catch (error) { console.error('Conversation lease release failed:', error) }
+    }
+    if (perfOutcome) {
+      if (!observed.has('server_ms')) mark('server_ms', measuredStart)
+      // Missing stages are absent (not zero); only timings and outcome leave
+      // this handler. Registration happens before response, write is after it.
+      queueConversationPerf(perfOutcome, Object.fromEntries(
+        [...observed].map(stage => [stage, timing[stage]])
+      ))
     }
   }
 }

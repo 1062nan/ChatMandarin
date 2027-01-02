@@ -1,21 +1,14 @@
 import { redirect } from 'next/navigation'
-import { createSupabaseServerClient } from '@/lib/supabase/server'
+import { getPracticePageContext } from '@/lib/auth/practice-page'
 import { AppNavbar } from '@/components/layout/app-navbar'
 import { getEffectivePlan } from '@/lib/subscription/access'
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
-  const supabase = await createSupabaseServerClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const { supabase, user, profile } = await getPracticePageContext()
 
   if (!user) {
     redirect('/login')
   }
-
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('id, display_name')
-    .eq('auth_id', user.id)
-    .single()
 
   const { data: subscription } = await supabase
     .from('subscriptions')

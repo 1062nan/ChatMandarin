@@ -48,13 +48,35 @@ export function ConversationClient({
   const router = useRouter()
   const quick = quickOpening(scenarioId)
   const funnelSeen = useRef(new Set<FunnelStage>())
+  const funnelPending = useRef(new Set<FunnelStage>())
+  const funnelTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const flushFunnel = useCallback(() => {
+    if (funnelTimer.current) clearTimeout(funnelTimer.current)
+    funnelTimer.current = null
+    const stages = [...funnelPending.current]
+    funnelPending.current.clear()
+    if (!stages.length) return
+    // Adjacent stages share one authenticated request. The server still
+    // deduplicates each individual stage by its UTC day; never blocks tutoring.
+    void fetch('/api/practice/funnel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stages }), keepalive: true }).catch(() => {})
+  }, [])
   const report = useCallback((stage: FunnelStage) => {
     if (funnelSeen.current.has(stage)) return
     funnelSeen.current.add(stage)
-    // Best-effort and content-free, never blocks recording or saving.
-    void fetch('/api/practice/funnel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ stage }), keepalive: true }).catch(() => {})
-  }, [])
+    funnelPending.current.add(stage)
+    if (funnelTimer.current === null) funnelTimer.current = setTimeout(flushFunnel, 250)
+  }, [flushFunnel])
+  useEffect(() => {
+    const hidden = () => { if (document.visibilityState === 'hidden') flushFunnel() }
+    window.addEventListener('pagehide', flushFunnel)
+    document.addEventListener('visibilitychange', hidden)
+    return () => {
+      window.removeEventListener('pagehide', flushFunnel)
+      document.removeEventListener('visibilitychange', hidden)
+      flushFunnel()
+    }
+  }, [flushFunnel])
   const [startRetry, setStartRetry] = useState(0)
   const [listening, setListening] = useState(false)
   const [state, setState] = useState<ConversationState>('idle')

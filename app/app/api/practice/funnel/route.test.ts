@@ -31,6 +31,19 @@ describe('daily practice diagnostics', () => {
     expect((await POST(req(input))).status).toBe(400)
     expect(m.upsert).not.toHaveBeenCalled()
   })
+  it('batches adjacent distinct stages with one verified auth request', async () => {
+    expect((await POST(req({stages:['mic_requested','mic_ready','mic_ready','audio_prepared','turn_submitted']}))).status).toBe(204)
+    expect(m.auth).toHaveBeenCalledTimes(1)
+    const rows=m.upsert.mock.calls[0][0]
+    expect(rows).toHaveLength(4)
+    expect(rows.map((r: any)=>r.stage)).toEqual(['mic_requested','mic_ready','audio_prepared','turn_submitted'])
+    expect(rows.every((r: any)=>r.learner_day_key===rows[0].learner_day_key)).toBe(true)
+  })
+  it.each([{stages:[]},{stages:['mic_ready','invalid']},{stages:['mic_ready'],audio:'forbidden'},{stages:Array(21).fill('mic_ready')},{stages:'mic_ready'}])('rejects invalid batch: %j',async input=>{
+    expect((await POST(req(input))).status).toBe(400)
+    expect(m.auth).not.toHaveBeenCalled()
+    expect(m.upsert).not.toHaveBeenCalled()
+  })
   it('does not accept anonymous or cross-site writes', async () => {
     m.auth.mockResolvedValue({ data: { user: null } })
     expect((await POST(req({ stage: 'mic_ready' }))).status).toBe(401)
