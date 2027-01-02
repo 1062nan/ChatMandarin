@@ -23,6 +23,12 @@ describe('immediate curated opening',()=>{
     expect(await r.json()).toMatchObject({conversation_id:'session',opening_message:'您好！请问几位？',opening_audio:null,guided_opening:true})
     expect(m.create).toHaveBeenCalledOnce(); expect(m.llm).not.toHaveBeenCalled(); expect(m.tts).not.toHaveBeenCalled()
   })
+  it('rejects unauthenticated requests without a middleware login check', async()=>{
+    m.server.mockResolvedValueOnce({auth:{getUser:async()=>({data:{user:null}})}})
+    expect((await POST(req('restaurant'))).status).toBe(401)
+    expect(m.create).not.toHaveBeenCalled()
+    expect(m.llm).not.toHaveBeenCalled()
+  })
   it('retains dynamic opening for other scenarios',async()=>{
     const r=await POST(req('hotel')); expect((await r.json()).opening_message).toBe('欢迎！')
     expect(m.llm).toHaveBeenCalledOnce(); expect(m.tts).toHaveBeenCalledOnce()

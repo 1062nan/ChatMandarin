@@ -2,7 +2,7 @@ import { QuickPracticeLink } from '@/components/conversation/quick-practice-link
 import { GuidedLearningPath } from '@/components/lessons/guided-learning-path'
 import { guidedPathway } from '@/lib/lessons/pathway'
 import { GUIDED_LESSONS } from '@/lib/lessons/daily-plan'
-import { createSupabaseServerClient } from '@/lib/supabase/server'
+import { getPracticePageContext } from '@/lib/auth/practice-page'
 import { getLearningPath } from '@/lib/db/learning-path'
 import { JourneyView } from './journey-view'
 import { collectCorrectionSchedule } from '@/lib/practice/review-summary'
@@ -13,17 +13,8 @@ import { planDailySession } from '@/lib/lessons/daily-session'
 export const metadata = { title: 'Dashboard' }
 
 export default async function DashboardPage() {
-  const supabase = await createSupabaseServerClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return null
-
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('*')
-    .eq('auth_id', user.id)
-    .single()
-
-  if (!profile) return null
+  const { supabase, user, profile } = await getPracticePageContext()
+  if (!user || !profile) return null
 
   const hskLevel = profile.hsk_level || 1
   const streak = profile.current_streak || 0

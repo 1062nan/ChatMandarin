@@ -64,6 +64,17 @@ describe('first conversation recording',()=>{
     expect(host.textContent).toContain('请坐。')
     expect(host.textContent).not.toContain('Your first 30 seconds')
   })
+  it('flushes adjacent funnel stages in one keepalive request on page exit',async()=>{
+    await click('Start recording')
+    await act(async()=>{m.recorder.onAudioLevel(.3)})
+    await click('Stop and send recording')
+    // Force a flush on navigation; actual practice already completed.
+    await act(async()=>window.dispatchEvent(new Event('pagehide')))
+    const batches=(f.mock.calls as unknown as Array<[string,RequestInit]>).filter(c=>c[0]==='/api/practice/funnel').map(c=>JSON.parse(String(c[1].body)).stages)
+    expect(batches.flat()).toEqual(expect.arrayContaining(['scene_opened','session_ready','mic_requested','mic_ready','audio_prepared','turn_submitted','turn_ready']))
+    expect(batches.some(stages=>stages.includes('audio_prepared')&&stages.includes('turn_submitted'))).toBe(true)
+    expect(batches.length).toBeLessThan(batches.flat().length)
+  })
   it('plays a sample only on demand and does not start a practice turn',async()=>{
     await click('Listen to example')
     expect(f.mock.calls.filter(c=>c[0]==='/api/tts')).toHaveLength(1)

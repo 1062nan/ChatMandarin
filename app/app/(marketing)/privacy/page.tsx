@@ -13,7 +13,7 @@ export default function PrivacyPage() {
 
       <Card className="mb-6">
         <CardContent className="space-y-4 p-6 text-sm leading-relaxed text-muted-foreground">
-          <p><strong className="text-foreground">Last updated:</strong> December 2026</p>
+          <p><strong className="text-foreground">Last updated:</strong> January 2027</p>
 
           <p>ChatMandarin (&quot;we&quot;, &quot;us&quot;, &quot;our&quot;) operates the website chatmandarin.cc and related services. This Privacy Policy explains how we collect, use, and protect your information.</p>
 
@@ -22,7 +22,7 @@ export default function PrivacyPage() {
             <li><strong>Account information:</strong> Email address, display name, authentication tokens (managed by Supabase Auth).</li>
             <li><strong>Learning data:</strong> Your HSK level, conversation transcripts, scores, mistakes, and progress data.</li>
             <li><strong>Audio data:</strong> Voice recordings are processed in real-time for speech recognition. We do <strong>NOT</strong> store your voice recordings unless you explicitly submit an speaking-practice session.</li>
-            <li><strong>Usage data:</strong> Browser type, device information, approximate location (country-level), and interaction logs. To diagnose practice access we also record a daily account pseudonym and a limited set of stage outcomes (for example, microphone readiness and whether a response reached the screen). These diagnostic events do not include recordings, transcripts, or IP addresses in the stage table; learning records are kept separately.</li>
+            <li><strong>Usage data:</strong> Browser type, device information, approximate location (country-level), and interaction logs. To diagnose practice access we also record a daily account pseudonym and a limited set of stage outcomes (for example, microphone readiness and whether a response reached the screen). These diagnostic events do not include recordings, transcripts, or IP addresses in the stage table; learning records are kept separately. We also maintain daily aggregate processing-time histograms for tutoring stages (such as speech recognition, response generation, and audio synthesis). These totals contain no account or conversation identifiers, recordings, transcripts, or IP addresses.</li>
           </ul>
 
           <h2 className="text-lg font-semibold text-foreground">How We Use Your Data</h2>

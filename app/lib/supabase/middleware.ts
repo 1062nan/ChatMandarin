@@ -6,7 +6,18 @@ import { createServerClient } from '@supabase/ssr'
 import { authHref, practicePath } from '@/lib/auth/return-path'
 import { NextResponse, type NextRequest } from 'next/server'
 
+// These exact POST handlers validate getUser themselves, persist refreshed
+// cookies through next/headers and reject missing authentication. Do not exempt
+// a prefix, page, GET request, or an endpoint that relies on middleware alone.
+const SELF_AUTHENTICATED_POSTS = new Set([
+  '/api/conversation/start', '/api/conversation/turn', '/api/conversation/end',
+  '/api/tts', '/api/practice/funnel',
+])
+
 export async function updateSession(request: NextRequest) {
+  if (request.method === 'POST' && SELF_AUTHENTICATED_POSTS.has(request.nextUrl.pathname)) {
+    return NextResponse.next({ request })
+  }
   let supabaseResponse = NextResponse.next({
     request
   })
