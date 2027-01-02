@@ -6,7 +6,7 @@ const query = (sql) => db.query(sql)
 const sample = "select public.record_conversation_perf('saved','{\"server_ms\":4420,\"auth_ms\":240,\"reply_ms\":1990}'::jsonb)"
 try {
   await db.exec("create role anon; create role authenticated; create role service_role bypassrls; alter default privileges in schema public grant all on tables to anon, authenticated, service_role;")
-  const migration = await readFile(new URL('../supabase/migrations/20270102033823_conversation_perf_daily.sql', import.meta.url),'utf8')
+  const migration = await readFile(new URL('../supabase/migrations/20270102034424_conversation_perf_daily.sql', import.meta.url),'utf8')
   await db.exec(migration)
   await db.exec(migration) // repeat safe
   for (const role of ['anon','authenticated']) {
